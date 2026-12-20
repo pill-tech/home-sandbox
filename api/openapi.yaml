@@ -1,0 +1,1769 @@
+openapi: 3.1.0
+info:
+  title: home-sandboxd sandbox API
+  version: "1"
+  summary: Firecracker microVM sandboxes behind one bearer-authenticated HTTP API.
+  description: |
+    The HTTP / WebSocket API of `home-sandboxd`, the host daemon that runs disposable or persistent Firecracker
+    microVM sandboxes. Every route needs the bearer token (`Authorization: Bearer <token>`).
+
+    **Errors.** Every error is JSON of the shape `{"error": {"code": <ErrorCode>, "message": "..."}}`. A few codes
+    carry extra fields inside the `error` object: `persistent_quota_exceeded` adds `used_bytes` and `cap_bytes`,
+    `snapshot_requires_stop` adds `allocated_bytes` and `limit_bytes`. A path no route serves is
+    `404 not_found` with the message `no such route`; a route asked with a method it does not serve is `405` with an
+    empty body and an `Allow` header.
+
+    **Sandbox references.** Every `/v1/sandboxes/{id}...` route takes either the sandbox id (`sbx_<16 hex>`) or the
+    name of a non-destroyed sandbox. An unknown name is `404 not_found`; anything that is neither an id nor a valid
+    name is `400`. The name `count` is reserved.
+
+    **Compatibility.** Every change to this API is additive: new optional request fields, new response fields and
+    new routes. Clients must ignore response fields they do not know.
+servers:
+  - url: http://127.0.0.1:7420
+    description: A daemon listening on the loopback interface (the address is `SBX_BIND`).
+security:
+  - bearerAuth: []
+tags:
+  - name: host
+    description: Daemon and host state.
+  - name: sandboxes
+    description: Sandbox lifecycle.
+  - name: exec
+    description: Running commands in a sandbox.
+  - name: files
+    description: Getting files out of a sandbox.
+  - name: bases
+    description: Installed EROFS base images and their content-addressed store.
+  - name: warm-bases
+    description: Warm bases (saved sandbox snapshots a new sandbox can start from).
+
+paths:
+  /v1/health:
+    get:
+      tags: [host]
+      operationId: getHealth
+      summary: Daemon health, capacity and accounting.
+      description: |
+        `ok` is true when the pool is above its free-space floor, host memory can be read, the VM count is under
+        `max_vms`, the pool is healthy and the daemon is not paused. Every other field is informational.
+      responses:
+        "200":
+          description: The daemon's state.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/Internal"
+
+  /v1/sandboxes:
+    get:
+      tags: [sandboxes]
+      operationId: listSandboxes
+      summary: List non-destroyed sandboxes, optionally filtered.
+      description: |
+        Ordered by id, paged by `cursor` (the `next` of the previous page). Every filter given must match; unknown
+        query keys are ignored.
+      parameters:
+        - name: cursor
+          in: query
+          description: The `next` of the previous page (a sandbox id).
+          schema:
+            type: string
+        - name: limit
+          in: query
+          description: Page size (clamped to `1..=500`).
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 100
+        - name: state
+          in: query
+          schema:
+            $ref: "#/components/schemas/SandboxState"
+        - name: persistent
+          in: query
+          description: "`true` / `1` or `false` / `0`."
+          schema:
+            type: string
+            enum: ["true", "false", "1", "0"]
+        - name: base
+          in: query
+          description: The EROFS base the sandbox boots on (its image, or a warm base's base image).
+          schema:
+            type: string
+        - name: name
+          in: query
+          schema:
+            type: string
+        - name: label
+          in: query
+          description: "`key=value`; repeatable, every one must match."
+          style: form
+          explode: true
+          schema:
+            type: array
+            items:
+              type: string
+      responses:
+        "200":
+          description: One page of sandboxes.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SandboxList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/Internal"
+    post:
+      tags: [sandboxes]
+      operationId: createSandbox
+      summary: Create and boot a sandbox.
+      description: |
+        Admission is decided before any heavy work: a refused create is `503 capacity_exhausted` (or
+        `507 persistent_quota_exceeded` for a persistent sandbox over the persistent ceiling). The sandbox boots in
+        the background; poll `GET /v1/sandboxes/{id}` until it is `running`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateRequest"
+      responses:
+        "201":
+          description: Admitted; the sandbox is `starting`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/Internal"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+        "507":
+          $ref: "#/components/responses/InsufficientStorage"
+
+  /v1/sandboxes/count:
+    get:
+      tags: [sandboxes]
+      operationId: countSandboxes
+      summary: Sandbox counts and VM ceilings.
+      responses:
+        "200":
+          description: The counts.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Count"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/Internal"
+
+  /v1/sandboxes/{id}:
+    parameters:
+      - $ref: "#/components/parameters/SandboxRef"
+    get:
+      tags: [sandboxes]
+      operationId: getSandbox
+      summary: One sandbox.
+      responses:
+        "200":
+          description: The sandbox.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Sandbox"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    patch:
+      tags: [sandboxes]
+      operationId: updateSandbox
+      summary: Change a sandbox's persistence, name, labels or TTL.
+      description: |
+        Absent fields are left as they are. Turning `persistent` on checks the persistent ceiling
+        (`507 persistent_quota_exceeded`) and pins the sandbox's base into the content-addressed store.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PatchRequest"
+      responses:
+        "200":
+          description: The updated sandbox.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Sandbox"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/Internal"
+        "507":
+          $ref: "#/components/responses/InsufficientStorage"
+    delete:
+      tags: [sandboxes]
+      operationId: destroySandbox
+      summary: Stop a sandbox and delete its disk.
+      description: A persistent sandbox needs `?force=true` (`409 persistent_sandbox` without it).
+      parameters:
+        - name: force
+          in: query
+          description: Destroy a persistent sandbox too.
+          schema:
+            type: boolean
+            default: false
+      responses:
+        "200":
+          description: Destroyed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Destroyed"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/Internal"
+
+  /v1/sandboxes/{id}/stop:
+    parameters:
+      - $ref: "#/components/parameters/SandboxRef"
+    post:
+      tags: [sandboxes]
+      operationId: stopSandbox
+      summary: Graceful stop (the guest syncs and powers off); the disk is kept for `resume`.
+      responses:
+        "200":
+          description: Stopped.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SandboxStateResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/Internal"
+
+  /v1/sandboxes/{id}/kill:
+    parameters:
+      - $ref: "#/components/parameters/SandboxRef"
+    post:
+      tags: [sandboxes]
+      operationId: killSandbox
+      summary: Hard stop (the VM is killed); the disk is kept for `resume`.
+      description: |
+        A persistent sandbox is left `stopped` with `needs_fsck`, so its next resume checks its disk first.
+        A persistent sandbox killed before its first boot completed (still `starting`) has no disk worth resuming:
+        it ends `failed`, its `error` "stopped before its first boot finished" (`FIRST_BOOT_STOPPED`); destroy it and
+        create it again.
+      responses:
+        "200":
+          description: Stopped.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SandboxStateResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/Internal"
+
+  /v1/sandboxes/{id}/resume:
+    parameters:
+      - $ref: "#/components/parameters/SandboxRef"
+    post:
+      tags: [sandboxes]
+      operationId: resumeSandbox
+      summary: Boot a stopped sandbox again on its kept disk.
+      description: |
+        `200` when it is already running or starting, `202` when the resume was accepted (poll until `running`).
+        A persistent sandbox whose disk needs it runs `e2fsck` first (`409 upper_corrupt` when it cannot be
+        repaired; the disk is kept as it is).
+      responses:
+        "200":
+          description: Already running or starting.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SandboxStateResult"
+        "202":
+          description: Accepted; the sandbox is `starting`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SandboxStateResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/Internal"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+        "507":
+          $ref: "#/components/responses/InsufficientStorage"
+
+  /v1/sandboxes/{id}/exec:
+    parameters:
+      - $ref: "#/components/parameters/SandboxRef"
+    post:
+      tags: [exec]
+      operationId: execInSandbox
+      summary: Run a command in a running sandbox, streaming its output.
+      description: |
+        The response streams `ExecFrame`s: one JSON object per line (`application/x-ndjson`, the default), or, when
+        the request's `Accept` names `text/event-stream` with a non-zero q-value (at least as high as any
+        `application/x-ndjson` range), the same objects as Server-Sent Events
+        (`event: <type>` then `data: <json>`, each event ending with a blank line). The stream starts with output
+        frames (`stdout` / `stderr`), may carry a `timeout` frame, and ends with an `exit` or an `error` frame.
+        `timeout_s` covers the whole exec; at its end the process group gets SIGKILL. A client that hangs up ends
+        the exec (its process group is killed).
+      parameters:
+        - name: Accept
+          in: header
+          description: "`text/event-stream` (q > 0, not outranked by `application/x-ndjson`) for Server-Sent Events; anything else (or nothing) for NDJSON."
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ExecRequest"
+      responses:
+        "200":
+          description: The exec's frames, streamed.
+          content:
+            application/x-ndjson:
+              schema:
+                $ref: "#/components/schemas/ExecFrame"
+            text/event-stream:
+              schema:
+                type: string
+                description: "`event: <ExecFrame.type>\\ndata: <ExecFrame JSON>\\n\\n` per frame."
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+
+  /v1/sandboxes/{id}/exec/ws:
+    parameters:
+      - $ref: "#/components/parameters/SandboxRef"
+    get:
+      tags: [exec]
+      operationId: execInSandboxWebSocket
+      summary: Interactive exec over a WebSocket (optionally on a pseudo-terminal).
+      description: |
+        A WebSocket upgrade (`GET` with `Connection: Upgrade`, `Upgrade: websocket`). The sandbox must be running.
+
+        **Client to server.**
+        - The first message is text JSON, an `ExecWsStart`: `{"cmd": [...], "env": {}, "cwd": null}`, plus
+          `"pty": true` (and optionally `"cols"`, `"rows"`, the terminal's initial size; the guest defaults to
+          80 x 24 and clamps to `1..=1000`) to run the command on a pseudo-terminal.
+        - Binary messages are stdin, verbatim.
+        - Text `{"type": "eof"}` closes stdin (on a pseudo-terminal it is ignored: the terminal stays open).
+        - Text `{"type": "signal", "signal": 1..=64}` signals the command's process group.
+        - Text `{"type": "resize", "cols": 1..=1000, "rows": 1..=1000}` resizes the pseudo-terminal (ignored
+          without `pty`); a burst of resizes collapses to the latest size.
+        - Anything else is ignored.
+
+        **Server to client.**
+        - Text `{"type": "started", "exec_id": "ex_<32 hex>"}` first: the id for
+          `POST /v1/sandboxes/{id}/exec/{exec_id}/signal`.
+        - Binary messages are output: the first byte is the stream (`1` stdout, `2` stderr), the rest its bytes. On
+          a pseudo-terminal all output is stream `1`.
+        - Last, text `{"type": "exit", "code": N}`, or `{"type": "error", "code": "...", "message": "..."}`
+          (`bad_request` for a bad first message, `agent_unavailable`, `agent_lost`, or a guest agent's own code).
+        - Then a Close frame: `1000` after the exit, `1008` for a bad first message, `1011` otherwise; its reason
+          names why the session ended.
+
+        The server pings the client periodically; a client silent (no message, no pong) for the idle timeout is
+        disconnected and the command's process group killed.
+      responses:
+        "101":
+          description: Switching to the WebSocket protocol.
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "426":
+          description: Not a WebSocket upgrade request.
+
+  /v1/sandboxes/{id}/exec/{exec_id}/signal:
+    parameters:
+      - $ref: "#/components/parameters/SandboxRef"
+      - name: exec_id
+        in: path
+        required: true
+        description: The `exec_id` of a running WebSocket exec's `started` message.
+        schema:
+          type: string
+          pattern: "^[A-Za-z0-9_-]{1,128}$"
+    post:
+      tags: [exec]
+      operationId: signalExec
+      summary: Signal a running WebSocket exec's process group, out of band.
+      description: Never queued behind the WebSocket's unread stdin.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SignalRequest"
+      responses:
+        "200":
+          description: Delivered.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SignalResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "501":
+          $ref: "#/components/responses/NotImplemented"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+
+  /v1/sandboxes/{id}/sync:
+    parameters:
+      - $ref: "#/components/parameters/SandboxRef"
+    post:
+      tags: [files]
+      operationId: syncSandbox
+      summary: A tar of a running sandbox's workspace (or a path in it).
+      description: |
+        The tar is spooled on the host first (at most min(the VM's disk, `SBX_SYNC_MAX_BYTES`): `413 sync_too_large`)
+        and then streamed with its length known.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SyncRequest"
+      responses:
+        "200":
+          description: The tar.
+          headers:
+            X-Sync-Bytes:
+              description: The tar's length in bytes.
+              schema:
+                type: integer
+          content:
+            application/x-tar:
+              schema:
+                type: string
+                contentMediaType: application/x-tar
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "500":
+          $ref: "#/components/responses/Internal"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+        "507":
+          $ref: "#/components/responses/InsufficientStorage"
+
+  /v1/sandboxes/{id}/export:
+    parameters:
+      - $ref: "#/components/parameters/SandboxRef"
+    post:
+      tags: [files]
+      operationId: exportSandbox
+      summary: A zstd-compressed tar of a running or stopped sandbox's workspace.
+      description: |
+        A running sandbox is read through its guest agent; a stopped one is read from its disk image by a
+        read-only userspace reader (never mounted on the host), skipping overlay whiteouts and special files and
+        keeping symlinks as links. The uncompressed size is capped like `sync`. A sandbox that is starting,
+        stopping or failed is `409 not_exportable`.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ExportRequest"
+      responses:
+        "200":
+          description: The archive, streamed.
+          headers:
+            Content-Disposition:
+              description: '`attachment; filename="<id>-export.tar.zst"`'
+              schema:
+                type: string
+            X-Export-Format:
+              description: "`tar.zst`"
+              schema:
+                type: string
+          content:
+            application/zstd:
+              schema:
+                type: string
+                contentMediaType: application/zstd
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "500":
+          $ref: "#/components/responses/Internal"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+        "507":
+          $ref: "#/components/responses/InsufficientStorage"
+
+  /v1/sandboxes/{id}/rebase:
+    parameters:
+      - $ref: "#/components/parameters/SandboxRef"
+    post:
+      tags: [sandboxes]
+      operationId: rebaseSandbox
+      summary: Move a stopped persistent sandbox onto another base image.
+      description: |
+        `workspace_only` (the default) copies only `/workspace` onto a fresh disk over the new base (the old disk is
+        restored on any failure); `in_place` keeps the whole disk and only changes the base. The sandbox must be
+        persistent (`409 not_persistent`) and stopped (`409 must_be_stopped`); the target base must be installed
+        (`404 base_not_found`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RebaseRequest"
+      responses:
+        "200":
+          description: Rebased.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RebaseResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/Internal"
+        "507":
+          $ref: "#/components/responses/InsufficientStorage"
+
+  /v1/sandboxes/{id}/endpoints:
+    parameters:
+      - $ref: "#/components/parameters/SandboxRef"
+    post:
+      tags: [sandboxes]
+      operationId: openEndpoint
+      summary: An HTTPS URL for a port of a running sandbox.
+      description: |
+        Private unless `public` (only for a sandbox created with `inbound: open`). A private URL carries its key:
+        it is returned here and nowhere else.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EndpointRequest"
+      responses:
+        "200":
+          description: The endpoint.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Endpoint"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+
+  /v1/bases:
+    get:
+      tags: [bases]
+      operationId: listBases
+      summary: Installed EROFS base images and the content-addressed store.
+      description: |
+        `bases` lists the named bases (`<name>.erofs`, a file or an alias into the store). `pinned_store` lists
+        every `.store/<sha256>.erofs` blob, with the aliases pointing at it and the persistent sandboxes pinned to it.
+      responses:
+        "200":
+          description: The bases.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BaseList"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/Internal"
+
+  /v1/bases/gc:
+    delete:
+      tags: [bases]
+      operationId: gcBases
+      summary: Remove the store blobs nothing references.
+      description: |
+        A `.store/<sha256>.erofs` blob is kept while any base alias, any non-destroyed sandbox or any warm base
+        references it.
+      responses:
+        "200":
+          description: What was removed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BaseGcResult"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/Internal"
+
+  /v1/warm-bases:
+    get:
+      tags: [warm-bases]
+      operationId: listWarmBases
+      summary: Warm bases, paged by name.
+      parameters:
+        - name: cursor
+          in: query
+          description: The `next` of the previous page (a warm base name).
+          schema:
+            type: string
+        - name: limit
+          in: query
+          description: Page size (clamped to `1..=500`).
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 100
+      responses:
+        "200":
+          description: One page of warm bases.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WarmBaseList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/Internal"
+    post:
+      tags: [warm-bases]
+      operationId: saveWarmBase
+      summary: Save a sandbox as a warm base.
+      description: |
+        Saving a running sandbox first cleans it (temporary files, stopped containers, build caches, logs) and
+        freezes its disk for the instant of the copy. On a pool that cannot reflink, a running sandbox whose disk
+        allocates more than 512 MiB is `409 snapshot_requires_stop` unless `allow_slow_freeze` is set.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WarmSaveRequest"
+      responses:
+        "201":
+          description: Saved.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WarmSaveResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/Internal"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "507":
+          $ref: "#/components/responses/InsufficientStorage"
+
+  /v1/warm-bases/{name}:
+    parameters:
+      - name: name
+        in: path
+        required: true
+        description: The warm base's name.
+        schema:
+          type: string
+    delete:
+      tags: [warm-bases]
+      operationId: deleteWarmBase
+      summary: Delete a warm base (idempotent).
+      responses:
+        "200":
+          description: Deleted (or never there).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WarmDeleted"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/Internal"
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: The daemon's API token (the file `SBX_TOKEN_FILE` names).
+
+  parameters:
+    SandboxRef:
+      name: id
+      in: path
+      required: true
+      description: A sandbox id (`sbx_<16 hex>`) or the name of a non-destroyed sandbox.
+      schema:
+        type: string
+        pattern: "^(sbx_[0-9a-f]{16}|[a-z0-9][a-z0-9._-]{0,63})$"
+
+  responses:
+    BadRequest:
+      description: "`bad_request`, `invalid_input` or `unknown_image`."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Unauthorized:
+      description: "`unauthorized`: a missing or wrong bearer token."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Forbidden:
+      description: "`inbound_closed`."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    NotFound:
+      description: "`not_found`, `exec_not_found` or `base_not_found`."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Conflict:
+      description: |
+        `conflict`, `name_conflict`, `persistent_sandbox`, `sandbox_stopping`, `snapshot_expired`,
+        `snapshot_requires_stop`, `upper_corrupt`, `not_running`, `not_exportable`, `not_persistent` or
+        `must_be_stopped`.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    PayloadTooLarge:
+      description: "`sync_too_large`."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Internal:
+      description: "`internal`."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    NotImplemented:
+      description: "`unsupported`: the guest agent predates the feature."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    BadGateway:
+      description: "`agent_unavailable`: the guest agent could not be reached or failed."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Unavailable:
+      description: "`capacity_exhausted`, `provider_paused` or `endpoint_unconfigured`."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    GatewayTimeout:
+      description: "`agent_timeout`."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    InsufficientStorage:
+      description: "`insufficient_storage` or `persistent_quota_exceeded`."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+
+  schemas:
+    ErrorCode:
+      type: string
+      description: |
+        Every error code the daemon emits. HTTP errors carry it in `error.code`; `agent_lost` and
+        `agent_unresponsive` (and `bad_request` / `agent_unavailable` of a WebSocket's first message or connect) only
+        ever appear in an exec stream's `error` frame.
+
+        - `bad_request` (400): a malformed body, field or path segment.
+        - `invalid_input` (400): a field outside its domain.
+        - `unknown_image` (400): no base or warm base of that name.
+        - `unauthorized` (401): a missing or wrong bearer token.
+        - `inbound_closed` (403): the sandbox's inbound mode forbids that endpoint.
+        - `not_found` (404): no such sandbox (id or name), warm base or route.
+        - `exec_not_found` (404): no such exec running in that sandbox.
+        - `base_not_found` (404): the rebase target base is not installed.
+        - `conflict` (409): the resource is in the wrong state for the request.
+        - `name_conflict` (409): another non-destroyed sandbox has that name.
+        - `persistent_sandbox` (409): destroying a persistent sandbox needs `?force=true`.
+        - `sandbox_stopping` (409): the sandbox is still stopping.
+        - `snapshot_expired` (409): the sandbox's kept disk or base is gone; it cannot resume.
+        - `snapshot_requires_stop` (409): stop the sandbox (or pass `allow_slow_freeze`) to save it.
+        - `upper_corrupt` (409): `e2fsck` could not repair the sandbox's disk (kept as it is).
+        - `not_running` (409): the sandbox is not running.
+        - `not_exportable` (409): the sandbox is neither running nor stopped.
+        - `not_persistent` (409): only a persistent sandbox can be rebased.
+        - `must_be_stopped` (409): the sandbox must be stopped first.
+        - `sync_too_large` (413): the tar exceeds the size cap.
+        - `internal` (500): an unexpected failure on the host.
+        - `unsupported` (501): the guest agent predates the feature.
+        - `agent_unavailable` (502): the guest agent could not be reached or failed.
+        - `capacity_exhausted` (503): admission refused (VMs, vCPU, RAM, disk or concurrent syncs).
+        - `provider_paused` (503): the operator paused the daemon.
+        - `endpoint_unconfigured` (503): this host serves no endpoints.
+        - `agent_timeout` (504): the guest agent stopped answering.
+        - `insufficient_storage` (507): the pool is below its free-space floor, or a snapshot cannot fit.
+        - `persistent_quota_exceeded` (507): over the persistent sandboxes' disk ceiling.
+        - `agent_lost` (exec stream): the guest agent's connection broke.
+        - `agent_unresponsive` (exec stream): the guest did not exit after SIGKILL.
+      enum:
+        - bad_request
+        - invalid_input
+        - unknown_image
+        - unauthorized
+        - inbound_closed
+        - not_found
+        - exec_not_found
+        - base_not_found
+        - conflict
+        - name_conflict
+        - persistent_sandbox
+        - sandbox_stopping
+        - snapshot_expired
+        - snapshot_requires_stop
+        - upper_corrupt
+        - not_running
+        - not_exportable
+        - not_persistent
+        - must_be_stopped
+        - sync_too_large
+        - internal
+        - unsupported
+        - agent_unavailable
+        - capacity_exhausted
+        - provider_paused
+        - endpoint_unconfigured
+        - agent_timeout
+        - insufficient_storage
+        - persistent_quota_exceeded
+        - agent_lost
+        - agent_unresponsive
+
+    Error:
+      type: object
+      required: [error]
+      additionalProperties: false
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          additionalProperties: false
+          properties:
+            code:
+              $ref: "#/components/schemas/ErrorCode"
+            message:
+              type: string
+            used_bytes:
+              type: integer
+              description: "`persistent_quota_exceeded` only: what persistent sandboxes use now."
+            cap_bytes:
+              type: integer
+              description: "`persistent_quota_exceeded` only: the persistent ceiling."
+            allocated_bytes:
+              type: [integer, "null"]
+              description: "`snapshot_requires_stop` only: what the sandbox's disk allocates (null: not measured)."
+            limit_bytes:
+              type: integer
+              description: "`snapshot_requires_stop` only: the largest disk a running save may freeze (536870912)."
+
+    SandboxState:
+      type: string
+      enum: [starting, running, stopping, stopped, failed]
+
+    Inbound:
+      type: string
+      description: Which endpoints the sandbox may have.
+      enum: [home-only, open, closed]
+
+    Labels:
+      type: object
+      description: |
+        At most 32 labels; keys are 1..=64 of `[A-Za-z0-9._/-]`, values at most 256 bytes with no control
+        characters.
+      maxProperties: 32
+      propertyNames:
+        pattern: "^[A-Za-z0-9._/-]{1,64}$"
+      additionalProperties:
+        type: string
+
+    SandboxName:
+      type: string
+      description: A sandbox name; never starts with `sbx_` and is never `count`.
+      pattern: "^[a-z0-9][a-z0-9._-]{0,63}$"
+
+    Sandbox:
+      type: object
+      required: [id, state, thread, project, image, up_s, cpu, vcpu, ram_gb, mem_gb, disk_gb, error, ttl_s, inbound,
+        isolated, persistent, needs_fsck, name, labels, base]
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          pattern: "^sbx_[0-9a-f]{16}$"
+        state:
+          $ref: "#/components/schemas/SandboxState"
+        thread:
+          type: string
+          description: The caller's free-form tag (empty when not given).
+        project:
+          type: [string, "null"]
+        image:
+          type: string
+          description: The base or warm base it was created from.
+        up_s:
+          type: integer
+          description: Seconds since it last (re)started while it is live; 0 otherwise.
+        cpu:
+          type: integer
+          description: Same as `vcpu` (kept for older clients).
+        vcpu:
+          type: integer
+        ram_gb:
+          type: number
+          description: The VM's RAM in GiB.
+        mem_gb:
+          type: number
+          description: Same as `ram_gb`.
+        disk_gb:
+          type: integer
+          description: The disk cap in GiB.
+        error:
+          type: [string, "null"]
+        ttl_s:
+          type: [integer, "null"]
+          description: Longest active lifetime in seconds, counted from the last (re)start.
+        inbound:
+          $ref: "#/components/schemas/Inbound"
+        isolated:
+          type: boolean
+        persistent:
+          type: boolean
+        needs_fsck:
+          type: boolean
+          description: Its disk was cut mid-write; the next resume runs `e2fsck` first.
+        name:
+          type: [string, "null"]
+        labels:
+          $ref: "#/components/schemas/Labels"
+        base:
+          type: string
+          description: The EROFS base it boots on.
+
+    SandboxList:
+      type: object
+      required: [sandboxes, next]
+      additionalProperties: false
+      properties:
+        sandboxes:
+          type: array
+          items:
+            $ref: "#/components/schemas/Sandbox"
+        next:
+          type: [string, "null"]
+          description: The cursor of the next page; null on the last one.
+
+    CreateRequest:
+      type: object
+      required: [image]
+      additionalProperties: false
+      properties:
+        image:
+          type: string
+          description: An installed base, or a warm base.
+          pattern: "^[a-z0-9][a-z0-9._-]{0,63}$"
+        thread:
+          type: string
+          description: A free-form tag, 1..=128 of `[A-Za-z0-9._:-]` (optional).
+        project:
+          type: [string, "null"]
+          description: 1..=128 of `[A-Za-z0-9._:-]`.
+        vcpu:
+          type: [integer, "null"]
+          description: Default and range from the daemon's configuration.
+        mem_mib:
+          type: [integer, "null"]
+          description: Default and range from the daemon's configuration.
+        disk_gib:
+          type: [integer, "null"]
+          description: Default and range from the daemon's configuration (a warm base fixes it).
+        ttl_s:
+          type: [integer, "null"]
+          minimum: 60
+          maximum: 86400
+        inbound:
+          oneOf:
+            - $ref: "#/components/schemas/Inbound"
+            - type: "null"
+        isolated:
+          type: [boolean, "null"]
+          description: Remove a warm base's third-party credential files before the sandbox runs.
+        warm_only:
+          type: boolean
+          default: false
+          description: "`image` must be a warm base."
+        isolate_scrub_extra:
+          type: array
+          maxItems: 32
+          description: With `isolated` only. Extra home-relative paths the isolation pass removes.
+          items:
+            type: string
+        isolate_preserve:
+          type: array
+          maxItems: 32
+          description: With `isolated` only. Paths strictly inside an `isolate_scrub_extra` entry to keep.
+          items:
+            type: string
+        name:
+          oneOf:
+            - $ref: "#/components/schemas/SandboxName"
+            - type: "null"
+        labels:
+          $ref: "#/components/schemas/Labels"
+        persistent:
+          type: boolean
+          default: false
+          description: Never reaped, evicted or destroyed by the daemon on its own; no default TTL.
+
+    CreateResult:
+      type: object
+      required: [id, state, name, persistent]
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          pattern: "^sbx_[0-9a-f]{16}$"
+        state:
+          $ref: "#/components/schemas/SandboxState"
+        name:
+          type: [string, "null"]
+        persistent:
+          type: boolean
+
+    PatchRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        persistent:
+          type: boolean
+        name:
+          description: A new name, or null to clear it.
+          oneOf:
+            - $ref: "#/components/schemas/SandboxName"
+            - type: "null"
+        labels:
+          $ref: "#/components/schemas/Labels"
+        ttl_s:
+          description: A new TTL, or null to clear it.
+          type: [integer, "null"]
+          minimum: 60
+          maximum: 86400
+
+    Count:
+      type: object
+      required: [active, stopped, persistent, ephemeral, max_vms, resume_max_vms]
+      additionalProperties: false
+      properties:
+        active:
+          type: integer
+          description: Sandboxes starting, running or stopping.
+        stopped:
+          type: integer
+        persistent:
+          type: integer
+          description: Non-destroyed persistent sandboxes.
+        ephemeral:
+          type: integer
+          description: Non-destroyed ephemeral sandboxes.
+        max_vms:
+          type: integer
+          description: The create ceiling.
+        resume_max_vms:
+          type: integer
+          description: The resume ceiling (the create ceiling plus the resume reserve).
+
+    Destroyed:
+      type: object
+      required: [id, state]
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+        state:
+          const: destroyed
+
+    SandboxStateResult:
+      type: object
+      required: [id, state]
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+        state:
+          $ref: "#/components/schemas/SandboxState"
+
+    ExecRequest:
+      type: object
+      required: [cmd]
+      additionalProperties: false
+      properties:
+        cmd:
+          type: array
+          minItems: 1
+          maxItems: 4096
+          items:
+            type: string
+        env:
+          type: object
+          additionalProperties:
+            type: string
+        cwd:
+          type: [string, "null"]
+        stdin_b64:
+          type: [string, "null"]
+          description: The whole stdin, base64.
+        timeout_s:
+          type: [integer, "null"]
+          minimum: 1
+          maximum: 86400
+          default: 3600
+
+    ExecFrame:
+      type: object
+      description: |
+        One frame of an exec stream:
+        - `{"type": "stdout" | "stderr", "b64": "<base64>"}`: output;
+        - `{"type": "timeout", "after_s": N}`: `timeout_s` elapsed and SIGKILL was sent;
+        - `{"type": "exit", "code": N, "timed_out": bool}`: the command exited (last frame);
+        - `{"type": "error", "code": "<code>", "message": "..."}`: the exec failed (last frame); `code` is
+          `agent_lost`, `agent_unresponsive` or a guest agent's own code.
+      required: [type]
+      properties:
+        type:
+          type: string
+          enum: [stdout, stderr, timeout, exit, error]
+        b64:
+          type: string
+        after_s:
+          type: integer
+        code:
+          type: [integer, string]
+          description: The exit code (`exit`) or the error code (`error`).
+        timed_out:
+          type: boolean
+        message:
+          type: string
+
+    ExecWsStart:
+      type: object
+      description: The first (text) message of a WebSocket exec.
+      required: [cmd]
+      properties:
+        cmd:
+          type: array
+          minItems: 1
+          maxItems: 4096
+          items:
+            type: string
+        env:
+          type: object
+          additionalProperties:
+            type: string
+        cwd:
+          type: [string, "null"]
+        pty:
+          type: boolean
+          default: false
+        cols:
+          type: [integer, "null"]
+          minimum: 1
+          maximum: 1000
+        rows:
+          type: [integer, "null"]
+          minimum: 1
+          maximum: 1000
+
+    ExecWsControl:
+      type: object
+      description: A client's text message after the first.
+      required: [type]
+      properties:
+        type:
+          type: string
+          enum: [eof, signal, resize]
+        signal:
+          type: integer
+          minimum: 1
+          maximum: 64
+        cols:
+          type: integer
+          minimum: 1
+          maximum: 1000
+        rows:
+          type: integer
+          minimum: 1
+          maximum: 1000
+
+    SignalRequest:
+      type: object
+      required: [signal]
+      additionalProperties: false
+      properties:
+        signal:
+          type: integer
+          minimum: 1
+          maximum: 64
+
+    SignalResult:
+      type: object
+      required: [id, exec_id, signal, delivered]
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+        exec_id:
+          type: string
+        signal:
+          type: integer
+        delivered:
+          const: true
+
+    SyncRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        path:
+          type: [string, "null"]
+          description: A path in the guest (default the workspace).
+
+    ExportRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        path:
+          type: [string, "null"]
+          description: A path inside `/workspace` (default `/workspace` itself).
+        format:
+          type: string
+          enum: [tar.zst]
+          default: tar.zst
+
+    RebaseRequest:
+      type: object
+      required: [target_base]
+      additionalProperties: false
+      properties:
+        target_base:
+          type: string
+          pattern: "^[a-z0-9][a-z0-9._-]{0,63}$"
+        mode:
+          type: string
+          enum: [workspace_only, in_place]
+          default: workspace_only
+
+    RebaseResult:
+      description: |
+        The updated sandbox (every `Sandbox` field) and what changed. The `Sandbox` fields are listed here rather than
+        combined with `allOf`, because `Sandbox` refuses keys it does not define (`additionalProperties: false`).
+      type: object
+      required: [id, state, thread, project, image, up_s, cpu, vcpu, ram_gb, mem_gb, disk_gb, error, ttl_s, inbound,
+        isolated, persistent, needs_fsck, name, labels, base, rebased, mode, previous_base, previous_base_sha256,
+        base_sha256]
+      additionalProperties: false
+      properties:
+        id:
+          $ref: "#/components/schemas/Sandbox/properties/id"
+        state:
+          $ref: "#/components/schemas/Sandbox/properties/state"
+        thread:
+          $ref: "#/components/schemas/Sandbox/properties/thread"
+        project:
+          $ref: "#/components/schemas/Sandbox/properties/project"
+        image:
+          $ref: "#/components/schemas/Sandbox/properties/image"
+        up_s:
+          $ref: "#/components/schemas/Sandbox/properties/up_s"
+        cpu:
+          $ref: "#/components/schemas/Sandbox/properties/cpu"
+        vcpu:
+          $ref: "#/components/schemas/Sandbox/properties/vcpu"
+        ram_gb:
+          $ref: "#/components/schemas/Sandbox/properties/ram_gb"
+        mem_gb:
+          $ref: "#/components/schemas/Sandbox/properties/mem_gb"
+        disk_gb:
+          $ref: "#/components/schemas/Sandbox/properties/disk_gb"
+        error:
+          $ref: "#/components/schemas/Sandbox/properties/error"
+        ttl_s:
+          $ref: "#/components/schemas/Sandbox/properties/ttl_s"
+        inbound:
+          $ref: "#/components/schemas/Sandbox/properties/inbound"
+        isolated:
+          $ref: "#/components/schemas/Sandbox/properties/isolated"
+        persistent:
+          $ref: "#/components/schemas/Sandbox/properties/persistent"
+        needs_fsck:
+          $ref: "#/components/schemas/Sandbox/properties/needs_fsck"
+        name:
+          $ref: "#/components/schemas/Sandbox/properties/name"
+        labels:
+          $ref: "#/components/schemas/Sandbox/properties/labels"
+        rebased:
+          const: true
+        mode:
+          type: string
+          enum: [workspace_only, in_place]
+        previous_base:
+          type: string
+          description: The base it was on.
+        previous_base_sha256:
+          type: [string, "null"]
+          description: The SHA-256 of the base it booted on (`null` if never recorded).
+        base:
+          type: string
+          description: The base it is on now (`target_base`).
+        base_sha256:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+          description: The SHA-256 of that base, pinned as `.store/<sha256>.erofs`.
+
+    EndpointRequest:
+      type: object
+      required: [port]
+      additionalProperties: false
+      properties:
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+        public:
+          type: boolean
+          default: false
+
+    Endpoint:
+      type: object
+      required: [url, port, public, private]
+      additionalProperties: false
+      properties:
+        url:
+          type: string
+          format: uri
+        port:
+          type: integer
+        public:
+          type: boolean
+        private:
+          type: boolean
+
+    Base:
+      type: object
+      required: [name, bytes, sha256, pinned_by]
+      properties:
+        name:
+          type: string
+        bytes:
+          type: integer
+          description: The image's size.
+        sha256:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        pinned_by:
+          type: array
+          description: The non-destroyed persistent sandboxes pinned to this image's content.
+          items:
+            type: string
+
+    StoreEntry:
+      type: object
+      required: [sha256, size_bytes, aliases, pinned_by]
+      properties:
+        sha256:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        size_bytes:
+          type: integer
+        aliases:
+          type: array
+          description: The base names pointing at this blob.
+          items:
+            type: string
+        pinned_by:
+          type: array
+          description: The non-destroyed persistent sandboxes pinned to it.
+          items:
+            type: string
+
+    BaseList:
+      type: object
+      required: [bases, pinned_store]
+      properties:
+        bases:
+          type: array
+          items:
+            $ref: "#/components/schemas/Base"
+        pinned_store:
+          type: array
+          items:
+            $ref: "#/components/schemas/StoreEntry"
+
+    BaseGcResult:
+      type: object
+      required: [removed, freed_bytes, kept]
+      properties:
+        removed:
+          type: array
+          description: The SHA-256 of every blob removed.
+          items:
+            type: string
+            pattern: "^[0-9a-f]{64}$"
+        freed_bytes:
+          type: integer
+        kept:
+          type: integer
+          description: Blobs still referenced, kept.
+
+    WarmBase:
+      type: object
+      required: [name, base_image, gb, logical_bytes, allocated_bytes, compressed_bytes, saved_at, last_used_at]
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+        base_image:
+          type: string
+        gb:
+          type: number
+          description: What it costs in the snapshot store, in GiB.
+        logical_bytes:
+          type: integer
+        allocated_bytes:
+          type: integer
+        compressed_bytes:
+          type: integer
+        saved_at:
+          type: integer
+        last_used_at:
+          type: integer
+
+    WarmBaseList:
+      type: object
+      required: [bases, next]
+      additionalProperties: false
+      properties:
+        bases:
+          type: array
+          items:
+            $ref: "#/components/schemas/WarmBase"
+        next:
+          type: [string, "null"]
+
+    WarmSaveRequest:
+      type: object
+      required: [name, sandbox_id]
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          pattern: "^[a-z0-9][a-z0-9._-]{0,63}$"
+        sandbox_id:
+          type: string
+          description: A sandbox id or name.
+        replace:
+          type: boolean
+          default: false
+        allow_slow_freeze:
+          type: boolean
+          default: false
+          description: On a pool that cannot reflink, freeze a running sandbox for the whole copy anyway.
+
+    WarmSaveResult:
+      type: object
+      description: The saved warm base and what saving it did (sizes in bytes, times in milliseconds).
+      required: [name, base_image, base_sha256, sandbox_id, state]
+      properties:
+        name:
+          type: string
+        base_image:
+          type: string
+        base_sha256:
+          type: string
+        sandbox_id:
+          type: string
+        state:
+          $ref: "#/components/schemas/SandboxState"
+        logical_bytes:
+          type: integer
+        allocated_bytes:
+          type: integer
+        compressed_bytes:
+          type: integer
+        frozen:
+          type: boolean
+        reflinked:
+          type: boolean
+
+    WarmDeleted:
+      type: object
+      required: [name, state, existed]
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+        state:
+          const: deleted
+        existed:
+          type: boolean
+
+    Health:
+      type: object
+      additionalProperties: false
+      required: [ok, paused, pool_ok, endpoints_enabled, endpoints_private, endpoints_public, vcpu_allocated,
+        vcpu_budget, active_vms, max_vms, resume_reserve_vms, resume_max_vms, resume_vcpu_budget,
+        resume_ram_budget_mib, ram_allocated_mib, ram_budget_mib, mem_available_mib, host_reserve_mib,
+        vmm_overhead_mib, ram_starting_mib, starting_vms, mem_admittable_mib, balloon_free_page_reporting,
+        balloon_reclaim_enabled, balloon_reclaim_active, balloon_reclaim_pulses_total,
+        balloon_reclaim_reclaimed_mib_total, balloon_reclaim_errors_total, balloon_reclaim_last_tick_at,
+        disk_free_pct, disk_floor_pct, snapshots_bytes, snapshots_budget_bytes, snap_budget_pct, warm_base_count,
+        active_committed_bytes, stopped_vms, active_caps_bytes, stopped_allocated_bytes, active_budget_bytes,
+        active_budget_pct, tier2_evict_high_pct, tier2_evict_low_pct, trash_pending, trash_unlinked_total,
+        proactive_evictions_total, persistent_vms, persistent_used_bytes, persistent_cap_bytes, fs_type, version]
+      properties:
+        ok:
+          type: boolean
+          description: The daemon can admit a new sandbox right now.
+        paused:
+          type: boolean
+          description: The operator's pause sentinel exists (create and resume are refused).
+        pool_ok:
+          type: boolean
+        endpoints_enabled:
+          type: boolean
+        endpoints_private:
+          type: integer
+        endpoints_public:
+          type: integer
+        vcpu_allocated:
+          type: integer
+        vcpu_budget:
+          type: integer
+        active_vms:
+          type: integer
+        max_vms:
+          type: integer
+        resume_reserve_vms:
+          type: integer
+        resume_max_vms:
+          type: integer
+        resume_vcpu_budget:
+          type: integer
+        resume_ram_budget_mib:
+          type: integer
+        ram_allocated_mib:
+          type: integer
+        ram_budget_mib:
+          type: integer
+        mem_available_mib:
+          type: [integer, "null"]
+        host_reserve_mib:
+          type: integer
+        vmm_overhead_mib:
+          type: integer
+        ram_starting_mib:
+          type: integer
+        starting_vms:
+          type: integer
+        mem_admittable_mib:
+          type: [integer, "null"]
+        balloon_free_page_reporting:
+          type: boolean
+        balloon_reclaim_enabled:
+          type: boolean
+        balloon_reclaim_active:
+          type: boolean
+        balloon_reclaim_pulses_total:
+          type: integer
+        balloon_reclaim_reclaimed_mib_total:
+          type: integer
+        balloon_reclaim_errors_total:
+          type: integer
+        balloon_reclaim_last_tick_at:
+          type: [integer, "null"]
+          description: Unix seconds of the reclaim controller's last tick; null until it first ticks.
+        disk_free_pct:
+          type: [number, "null"]
+        disk_floor_pct:
+          type: number
+        snapshots_bytes:
+          type: integer
+        snapshots_budget_bytes:
+          type: integer
+        snap_budget_pct:
+          type: number
+        warm_base_count:
+          type: integer
+        active_committed_bytes:
+          type: integer
+        stopped_vms:
+          type: integer
+        active_caps_bytes:
+          type: integer
+        stopped_allocated_bytes:
+          type: integer
+        active_budget_bytes:
+          type: integer
+        active_budget_pct:
+          type: number
+        tier2_evict_high_pct:
+          type: number
+        tier2_evict_low_pct:
+          type: number
+        trash_pending:
+          type: integer
+        trash_unlinked_total:
+          type: integer
+        proactive_evictions_total:
+          type: integer
+        persistent_vms:
+          type: integer
+          description: Non-destroyed persistent sandboxes.
+        persistent_used_bytes:
+          type: integer
+          description: What their disks allocate now.
+        persistent_cap_bytes:
+          type: integer
+          description: The persistent ceiling (0 disables persistent sandboxes).
+        fs_type:
+          type: string
+          enum: [btrfs, ext4, xfs, tmpfs, unknown]
+        version:
+          type: string
+          description: The daemon's version.

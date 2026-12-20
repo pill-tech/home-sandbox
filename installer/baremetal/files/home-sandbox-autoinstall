@@ -1,0 +1,121 @@
+#!/bin/bash
+# home-sandbox-autoinstall: the installer ISO's unattended boot hook (started by cloud-init in the live system as
+# the transient unit home-sandbox-autoinstall.service; see build-iso.sh).
+#
+#   0. Does nothing (prints how to install by hand) unless the kernel command line carries hsbx.autoinstall=1, which
+#      only the non-default GRUB entry "Home Sandbox Unattended Install (WIPES TARGET DISKS)" adds (build-iso.sh).
+#      The default entry, which the 5 s menu timeout boots, NEVER wipes: an ISO left attached, or booted again by a
+#      firmware boot-order reset, cannot erase the installed host (P1-3).
+#   1. Looks for an install config: a FAT32/ext4 partition labelled HSBXCFG (any attached disk or USB stick),
+#      else /cdrom/home-sandbox/config embedded by build-iso.sh --config-dir.
+#   2. Copies it to /run/home-sandbox/config (0700; secrets 0600) and validates it with config_parse.py.
+#   3. Only when host.yaml names `disks` AND `confirm_serials` does it run
+#        wipe-and-install.sh --config-dir ... --i-understand-this-wipes-target-disks --confirm-serials ... --poweroff
+#      (which still refuses unless the serials match the disks it finds, and refuses disks that already hold a
+#      Home Sandbox install unless host.yaml says reinstall: true). It powers off, not reboots: the installer and
+#      HSBXCFG media come out before the next power-on, so the ISO is never booted into again by accident.
+#   4. Otherwise it changes nothing and prints how to install by hand. Booting the ISO without a config NEVER
+#      wipes a disk.
+# Progress goes to the journal, the first serial port and the console.
+set -uo pipefail
+
+CDROM=${HS_CDROM:-/cdrom}
+BASE=${HS_AUTO_BASE:-$CDROM/home-sandbox}
+RUN=${HS_AUTO_RUN:-/run/home-sandbox}
+CFG=$RUN/config
+MNT=$RUN/config-medium
+WIPE=$BASE/installer/baremetal/wipe-and-install.sh
+PARSE=$BASE/installer/baremetal/lib/config_parse.py
+CMDLINE=${HS_AUTO_CMDLINE:-/proc/cmdline}
+OPT_IN=hsbx.autoinstall=1
+UNATTENDED_ENTRY="Home Sandbox Unattended Install (WIPES TARGET DISKS)"
+
+say() {
+  local m="home-sandbox-autoinstall: $*" t
+  printf '%s\n' "$m" >&2
+  for t in ${HS_AUTO_TTYS:-/dev/ttyS0 /dev/tty0}; do { printf '%s\r\n' "$m" >"$t"; } 2>/dev/null || true; done
+}
+
+manual() {
+  say "to install by hand: ssh in (or use this console) and run"
+  say "  $WIPE --disks /dev/DISK[,/dev/DISK2] --authorized-keys FILE --dry-run"
+  say "then repeat with --i-understand-this-wipes-target-disks --confirm-serials SERIAL[,SERIAL] --poweroff"
+  say "or attach a partition labelled HSBXCFG holding host.yaml + authorized_keys, reboot and pick the boot menu entry"
+  say "  '$UNATTENDED_ENTRY' (see README.md)"
+}
+
+# copy_config SRC: SRC's config files into $CFG with fixed modes (FAT has none of its own).
+copy_config() {
+  local src=$1 f
+  rm -rf "$CFG"
+  install -d -m 0700 "$CFG"
+  for f in host.yaml authorized_keys; do
+    if [ -f "$src/$f" ]; then install -m 0644 "$src/$f" "$CFG/$f"; fi
+  done
+  for f in root-password.hash wg.conf tailscale-authkey netplan.yaml; do
+    if [ -f "$src/$f" ]; then install -m 0600 "$src/$f" "$CFG/$f"; fi
+  done
+}
+
+find_config() {
+  local dev
+  install -d -m 0700 "$RUN"
+  dev=$(blkid -L HSBXCFG 2>/dev/null || true)
+  if [ -n "$dev" ]; then
+    install -d -m 0700 "$MNT"
+    if mount -o ro "$dev" "$MNT"; then
+      if [ -f "$MNT/host.yaml" ]; then
+        copy_config "$MNT"
+        umount "$MNT" 2>/dev/null || true
+        say "config from $dev (label HSBXCFG)"
+        return 0
+      fi
+      umount "$MNT" 2>/dev/null || true
+      say "$dev (label HSBXCFG) has no host.yaml"
+    else
+      say "cannot mount $dev (label HSBXCFG)"
+    fi
+  fi
+  if [ -f "$BASE/config/host.yaml" ]; then
+    copy_config "$BASE/config"
+    say "config embedded in the ISO"
+    return 0
+  fi
+  return 1
+}
+
+main() {
+  local disks serials env
+  say "starting (installer $(cat "$BASE/VERSION" 2>/dev/null || echo unknown))"
+  if [[ " $(cat "$CMDLINE" 2>/dev/null) " != *" $OPT_IN "* ]]; then
+    say "booted without $OPT_IN (not the '$UNATTENDED_ENTRY' menu entry): no install config is read and nothing will be wiped"
+    manual
+    return 0
+  fi
+  if ! find_config; then
+    say "no install config found (no HSBXCFG partition, no embedded config): nothing will be wiped"
+    manual
+    return 0
+  fi
+  if ! env=$(python3 -I "$PARSE" --config-dir "$CFG" --emit-env); then
+    say "the install config is not valid (see the journal): nothing will be wiped"
+    manual
+    return 1
+  fi
+  disks=$(printf '%s\n' "$env" | sed -n "s/^HS_CFG_DISKS=//p" | tr -d "'")
+  serials=$(printf '%s\n' "$env" | sed -n "s/^HS_CFG_CONFIRM_SERIALS=//p" | tr -d "'")
+  if [ -z "$disks" ] || [ -z "$serials" ]; then
+    say "host.yaml names no disks + confirm_serials: nothing will be wiped"
+    manual
+    return 0
+  fi
+  say "installing onto $disks (serials $serials); log: $RUN/install.log"
+  if "$WIPE" --config-dir "$CFG" --i-understand-this-wipes-target-disks --confirm-serials "$serials" --poweroff </dev/null; then
+    say "done; powering off. Remove the installer medium and the HSBXCFG medium, then power on into the installed host"
+    return 0
+  fi
+  say "wipe-and-install.sh refused or failed (see $RUN/install.log); the live system stays up for SSH"
+  return 1
+}
+
+if [ -z "${HS_SOURCE_ONLY:-}" ]; then main "$@"; fi

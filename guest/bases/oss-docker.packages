@@ -1,0 +1,11 @@
+# Packages the open-source `docker` EROFS image (guest/bases/docker.Dockerfile) adds to dev, one per line: Docker
+# Engine from download.docker.com (apt key checked by fingerprint before the build) and what dockerd needs in a guest.
+# Installed with --no-install-recommends; lines starting with # are skipped.
+docker-ce
+docker-ce-cli
+containerd.io
+docker-compose-plugin
+docker-buildx-plugin
+iptables
+nftables
+kmod

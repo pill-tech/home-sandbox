@@ -1,0 +1,16 @@
+[Unit]
+Description=Home Sandbox: SSH and the sandbox API answer only from the admin CIDR
+DefaultDependencies=no
+Wants=network-pre.target
+Before=network-pre.target ssh.service ssh.socket
+After=local-fs.target
+ConditionPathExists=/etc/home-sandbox/admin-acl.nft
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/home-sandbox/admin-acl.nft
+ExecStop=/usr/sbin/nft delete table inet home_sandbox_admin
+
+[Install]
+WantedBy=multi-user.target

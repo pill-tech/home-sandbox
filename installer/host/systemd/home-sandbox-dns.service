@@ -1,0 +1,60 @@
+[Unit]
+Description=Home Sandbox: DNSSEC-validating recursive resolver for sandboxes (inside the sandbox-egress netns)
+Requires=home-sandbox-egress.service
+After=home-sandbox-egress.service
+# A stop or restart of the egress netns stops/restarts the resolver too (never stranded in a deleted netns).
+PartOf=home-sandbox-egress.service
+# Keep retrying: while it is down the DNAT is gone and sandboxes ask Mullvad's resolver directly.
+StartLimitIntervalSec=0
+
+[Service]
+NetworkNamespacePath=/run/netns/sandbox-egress
+# unbound parses untrusted sandbox queries and remote answers: unprivileged, no capabilities, no IPv6. The
+# helpers that render its config and install/remove the netns DNAT run as root ("+").
+DynamicUser=yes
+ExecStartPre=+/usr/local/sbin/home-sandbox-dns write-config
+# DNSSEC (#149 m1): the RFC 5011 root trust anchor (auto-trust-anchor-file) persists in the StateDirectory, owned by
+# the dynamic user (DynamicUser: /var/lib/private/home-sandbox-dns). Ubuntu's AppArmor profile lets unbound write only
+# under /var/lib/unbound/, so the unit sees the same directory there (the profile is unchanged). Seeded from
+# dns-root-data by the unprivileged helper below (as the dynamic user, never "+"), when missing or invalid (no root
+# DNSKEY/DS, or unbound's ";;REVOKED" state).
+StateDirectory=home-sandbox-dns
+StateDirectoryMode=0700
+BindPaths=/var/lib/private/home-sandbox-dns:/var/lib/unbound/home-sandbox-dns
+ExecStartPre=/usr/local/sbin/home-sandbox-dns seed-anchor
+# The config lives in /etc/unbound: the package's AppArmor profile reads nothing else.
+ExecStart=/usr/sbin/unbound -d -p -c /etc/unbound/home-sandbox-dns.conf
+ExecStartPost=+/usr/local/sbin/home-sandbox-dns rules-on
+ExecStopPost=+/usr/local/sbin/home-sandbox-dns rules-off
+Restart=always
+RestartSec=2
+# Back off a crash loop (#201 m5): a persistent write-config / seed-anchor / rules-on failure is retried after 2 s,
+# then exponentially longer, up to 60 s between attempts (systemd >= 254), instead of every ~3 s forever.
+RestartSteps=5
+RestartMaxDelaySec=60
+# rules-on waits for the listener (<= 10 s), warms the cache (<= 5 x 12 s) and checks DNSSEC (<= 2 x 10 s) before
+# the DNAT goes in.
+TimeoutStartSec=120
+LimitNOFILE=65536
+# log-servfail lines are driven by sandbox queries: bound what one guest can push into the journal.
+LogRateLimitIntervalSec=10s
+LogRateLimitBurst=100
+MemoryMax=512M
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+# AF_NETLINK: unbound lists interfaces (getifaddrs) at start; without it "could not open ports".
+RestrictAddressFamilies=AF_INET AF_UNIX AF_NETLINK
+SystemCallFilter=@system-service
+
+[Install]
+# Also pulled in whenever the egress netns starts (#201 m4): with PartOf= above, egress start/stop/restart carries it.
+WantedBy=multi-user.target home-sandbox-egress.service

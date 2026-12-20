@@ -1,0 +1,11 @@
+[Unit]
+Description=Home Sandbox: sandbox egress guard every 2 minutes
+
+[Timer]
+# Soon after boot: a direct-nat host whose lease came after home-sandbox-egress gets its uplink within ~20 s.
+OnBootSec=20s
+OnUnitActiveSec=2min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

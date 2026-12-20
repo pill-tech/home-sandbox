@@ -1,0 +1,27 @@
+[package]
+name = "sbx-http-bridge"
+description = "Home Sandbox HTTP bridge: socket-activated HTTP/1.1 allow-list reverse proxy with a configurable route policy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "sbx_http_bridge"
+path = "src/lib.rs"
+
+[[bin]]
+name = "home-sandbox-http-bridge-proxy"
+path = "src/main.rs"
+
+# Only crates already in Cargo.lock (the same hyper 1.x stack as home-sandboxd's endpoint proxy): no new dependency.
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "signal", "sync"] }
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true

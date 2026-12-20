@@ -1,0 +1,6 @@
+# shellcheck settings for Home Sandbox v2 (scripts/static-check.sh runs shellcheck -x on every script).
+source-path=SCRIPTDIR
+# SC2317: functions called through traps / dispatch tables look unreachable to the checker.
+# SC2015: `A && B || C` is used on purpose where B cannot fail (pass/ok/echo/log helpers).
+# SC2016: single-quoted `sh -c '...$x'` bodies are meant to expand in the inner shell.
+disable=SC2317,SC2015,SC2016

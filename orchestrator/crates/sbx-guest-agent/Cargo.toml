@@ -1,0 +1,23 @@
+[package]
+name = "sbx-guest-agent"
+description = "In-VM agent: exec / sync / ping / shutdown over AF_VSOCK 5252 (static musl binary)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "sbx-guest-agent"
+path = "src/main.rs"
+
+[dependencies]
+sbx-proto = { path = "../sbx-proto" }
+libc.workspace = true
+tar = { version = "0.4", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,23 @@
+# Ubuntu packages of the open-source `base` EROFS image (guest/bases/base.Dockerfile), one per line.
+# Installed with --no-install-recommends; lines starting with # are skipped.
+tini
+ca-certificates
+git
+curl
+wget
+jq
+ripgrep
+fd-find
+rsync
+openssh-client
+tar
+zstd
+xz-utils
+sudo
+iproute2
+iputils-ping
+e2fsprogs
+procps
+util-linux
+less
+file

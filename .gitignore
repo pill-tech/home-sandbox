@@ -1,0 +1,25 @@
+# Never commit staged credentials, network configs, or runtime state
+.staging/
+*.key
+*.pem
+*.state
+60-wifi.yaml
+exit-proxy.env
+exit-proxy.json
+tailscale-authkey
+*.iso
+*.img
+target/
+.DS_Store
+
+.worktrees/
+__pycache__/
+*.pyc
+
+# Phase 2 build outputs: never commit kernels, images or binaries (checksums are reported instead)
+.phase2-artifacts/
+.phase3-artifacts/
+kernel/out/
+guest/out/
+*.erofs
+vmlinux*

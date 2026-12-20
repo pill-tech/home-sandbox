@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = ["crates/sbx-proto", "crates/sbx-guest-agent", "crates/sbx-snapstore", "crates/home-sandboxd", "crates/pill-sandbox-home", "crates/sbx-http-bridge", "crates/hsbx"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
+tokio = { version = "1", features = ["io-util"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+strip = "symbols"

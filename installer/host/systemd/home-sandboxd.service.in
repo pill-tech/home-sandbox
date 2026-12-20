@@ -1,0 +1,43 @@
+[Unit]
+Description=Home Sandbox: home-sandboxd (Firecracker microVM orchestrator)
+@REQUIRES_MOUNTS@After=home-sandbox-egress.service network-online.target
+# Requires=: restarting home-sandbox-egress restarts this unit too, and a daemon restart destroys every starting,
+# running, stopping and failed sandbox (stopped persistent ones survive when their kept upper verifies).
+Requires=home-sandbox-egress.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Root, but only with the capabilities it uses: TAPs, the L2 nft table and pinned neighbours (NET_ADMIN), each
+# Firecracker dropped to its own uid with the kvm group (SETUID/SETGID), per-VM files handed to that uid
+# (CHOWN/FOWNER), VM-owned run dirs and uppers removed (DAC_OVERRIDE), VMMs killed (KILL). It reads
+# /etc/home-sandbox/daemon.env itself and refuses to listen on 0.0.0.0 or the sandbox bridge.
+ExecStartPre=/usr/local/bin/home-sandboxd --check-config
+ExecStart=/usr/local/bin/home-sandboxd
+Restart=on-failure
+RestartSec=2
+# Every Firecracker VMM is a child in this unit's cgroup: when the kernel OOM-kills one, continue leaves the others
+# (and the daemon) running; the daemon moves just that sandbox to stopped.
+OOMPolicy=continue
+# No OOMScoreAdjust on purpose: guests (raised to +500 before they drop privileges) are picked first.
+LimitNOFILE=1048576
+# Above SBX_SHUTDOWN_GRACE_S (35 s) plus the daemon's own 2 s drain.
+TimeoutStopSec=45
+# mixed: SIGTERM to the daemon alone, so persistent guests can sync and power off before systemd kills the rest.
+KillMode=mixed
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_SETUID CAP_SETGID CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL
+NoNewPrivileges=yes
+ProtectSystem=strict
+RuntimeDirectory=home-sandboxd
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+# The pool: per-VM disks, the spool, cold snapshots and the bases (persistent sandboxes hard-link their base into
+# the bases' .store, so it must stay writable and on one mount with the bases).
+ReadWritePaths=@READ_WRITE_PATHS@ /var/lib/home-sandbox /run/home-sandboxd
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+# No PrivateDevices: Firecracker needs /dev/kvm and /dev/net/tun.
+
+[Install]
+WantedBy=multi-user.target

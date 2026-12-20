@@ -1,0 +1,3 @@
+// Home Sandbox: after every dpkg run (grub/shim updates included) copy the primary ESP to the second one.
+// Never fails dpkg.
+DPkg::Post-Invoke { "if [ -x /usr/local/sbin/home-sandbox-esp-sync ] && mountpoint -q /boot/efi; then /usr/local/sbin/home-sandbox-esp-sync sync >/dev/null 2>&1 || true; fi"; };

@@ -1,0 +1,24 @@
+[Unit]
+Description=Home Sandbox: HTTP allow-list bridge from sandboxes to @UPSTREAM@
+Requires=home-sandbox-http-bridge.socket
+After=home-sandbox-http-bridge.socket
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/home-sandbox-http-bridge-proxy --upstream=@UPSTREAM@ --max-conns=512 --max-conns-per-ip=32
+DynamicUser=yes
+IPAddressDeny=any
+IPAddressAllow=@UPSTREAM_IP@/32
+RestrictNamespaces=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_INET
+SystemCallFilter=@system-service
+LimitNOFILE=4096

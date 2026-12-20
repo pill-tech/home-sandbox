@@ -1,0 +1,8 @@
+[Unit]
+Description=Home Sandbox: keep both ESPs and their UEFI boot entries in sync
+After=local-fs.target
+ConditionPathIsMountPoint=/boot/efi
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/home-sandbox-esp-sync sync

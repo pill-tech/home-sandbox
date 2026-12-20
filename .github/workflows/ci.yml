@@ -1,0 +1,51 @@
+# CI: the static gate (lint, hygiene, secret scan, unit lint, cargo fmt/clippy), the unit suites, the Rust workspace
+# tests and the release binaries' ELF gate. Read-only token; no secrets; no inbound endpoints.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static-and-hygiene:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends shellcheck dash busybox python3-yaml musl-tools
+          rustup show active-toolchain
+      - name: Static check
+        run: scripts/static-check.sh
+      - name: Unit suites
+        run: tests/run.sh
+
+  rust-workspace:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends musl-tools
+          rustup show active-toolchain
+      - name: cargo test
+        working-directory: orchestrator
+        run: cargo test --workspace --locked
+      - name: Release binaries (glibc <= 2.34, static hsbx)
+        run: scripts/build-release.sh --version v0.0.0-ci --out "$RUNNER_TEMP/release" --bins-only

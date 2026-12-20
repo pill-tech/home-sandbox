@@ -1,0 +1,112 @@
+# Release: the static gate, then scripts/build-release.sh (binaries, kernel, bases, bare-metal ISO, SHA256SUMS), then
+# (tag pushes, or a dispatch with dry_run false) a GitHub Release whose SHA256SUMS is signed keyless with cosign.
+# Only the publish job may write; the build job's token is read-only.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (vX.Y.Z or vX.Y.Z-pre)"
+        required: true
+        type: string
+      dry_run:
+        description: "Build only; publish nothing"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      VERSION: ${{ inputs.version || github.ref_name }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Free disk space
+        run: |
+          # The release needs ~25 GiB (Docker bases, kernel, ISO); the runner's preinstalled SDKs are not used.
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: Version
+        run: |
+          [[ $VERSION =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "bad version: $VERSION"; exit 1; }
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends shellcheck dash busybox python3-yaml musl-tools \
+            xorriso erofs-utils btrfs-progs gdisk dosfstools mtools
+          rustup show active-toolchain
+      - name: Static check
+        run: scripts/static-check.sh
+      - name: Build the release
+        env:
+          RELEASE_REPO: ${{ github.repository }}
+          # a throwaway runner: drop Docker's build cache once the bases are built
+          HSBX_PRUNE_BUILD_CACHE: "1"
+        run: scripts/build-release.sh --version "$VERSION" --out "$RUNNER_TEMP/dist" --release-repo "$RELEASE_REPO"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-${{ env.VERSION }}
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+          # the assets are already compressed (gzip tarball, EROFS, the ISO's squashfs): store, do not re-zip
+          compression-level: 0
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' || inputs.dry_run == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      VERSION: ${{ inputs.version || github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-${{ env.VERSION }}
+          path: dist
+      - name: Verify
+        working-directory: dist
+        env:
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum -c --quiet SHA256SUMS
+          # GitHub Releases rejects an asset of 2 GiB or more: every file stays under 2,000,000,000 bytes (the ISO
+          # ships as .iso.part-* + .iso.sha256).
+          big=$(find . -maxdepth 1 -type f -size +1999999999c -printf '%f (%s bytes) ')
+          [ -z "$big" ] || { echo "release assets >= 2000000000 bytes: $big"; exit 1; }
+          if compgen -G 'home-sandbox-baremetal-*-amd64.iso.part-*' >/dev/null; then
+            iso=$(basename "$(find . -maxdepth 1 -name 'home-sandbox-baremetal-*-amd64.iso.sha256' | head -n 1)" .sha256)
+            [ -f "$iso.sha256" ] || { echo "ISO parts without their .iso.sha256"; exit 1; }
+            [ "$(cat "$iso".part-* | sha256sum | cut -d' ' -f1)" = "$(cut -d' ' -f1 "$iso.sha256")" ] ||
+              { echo "$iso.part-* do not reassemble to $iso.sha256"; exit 1; }
+          fi
+          # install.sh must fetch from this repository, never from an unset or foreign default (P2-8).
+          grep -Fqx "DEFAULT_RELEASE_REPO='$GH_REPO'  # stamped by scripts/build-release.sh --release-repo" install.sh ||
+            { echo "install.sh is not stamped with $GH_REPO"; exit 1; }
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
+      - name: Sign SHA256SUMS (keyless)
+        working-directory: dist
+        run: cosign sign-blob --yes --output-signature SHA256SUMS.sig --output-certificate SHA256SUMS.pem SHA256SUMS
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # The release (and a tag it creates on dispatch) points at exactly the commit that was built; on a tag push
+          # the tag must already exist there.
+          verify=()
+          [ "$GITHUB_REF_TYPE" = tag ] && verify=(--verify-tag)
+          gh release create "$VERSION" dist/* --title "$VERSION" --target "$GITHUB_SHA" "${verify[@]}" \
+            --notes "Checksums: SHA256SUMS (cosign keyless: SHA256SUMS.sig, SHA256SUMS.pem). Bare-metal ISO (split under GitHub's 2 GiB asset limit): download every home-sandbox-baremetal-$VERSION-amd64.iso.part-* and home-sandbox-baremetal-$VERSION-amd64.iso.sha256, then: sha256sum -c --ignore-missing SHA256SUMS && cat home-sandbox-baremetal-$VERSION-amd64.iso.part-* > home-sandbox-baremetal-$VERSION-amd64.iso && sha256sum -c home-sandbox-baremetal-$VERSION-amd64.iso.sha256"

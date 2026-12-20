@@ -1,0 +1,33 @@
+[package]
+name = "hsbx"
+description = "hsbx: the command-line client of home-sandboxd's HTTP API"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "hsbx"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hsbx"
+path = "src/main.rs"
+
+[dependencies]
+serde_json.workspace = true
+libc.workspace = true
+# A small blocking HTTP/1.1 client (src/http.rs) and a blocking WebSocket for `shell` / `cp` uploads: no async runtime,
+# no TLS stack, nothing but libc underneath (the release binary keeps the workspace's GLIBC ceiling).
+httparse = "1"
+tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
+base64 = "0.22"
+# `cp` uploads: the archive the guest's `tar -xf -` unpacks (symlinks archived as links, never followed).
+tar = { version = "0.4", default-features = false }
+
+[dev-dependencies]
+# The in-process mock home-sandboxd of tests/cli.rs.
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+tempfile = "3"

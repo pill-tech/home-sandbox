@@ -1,0 +1,30 @@
+[package]
+name = "pill-sandbox-home"
+description = "Home Sandbox as a Pill sandbox provider: the Pill Sandbox Plugin API v1 + v1.1 (docs/pill-integration.md) over home-sandboxd's HTTP/WebSocket API"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "pill_sandbox_home"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pill-sandbox-home"
+path = "src/main.rs"
+
+[dependencies]
+serde_json.workspace = true
+libc.workspace = true
+# The control plane is plain HTTP/1.1 over Tailscale (WireGuard): a small blocking client (src/http.rs) with a
+# 350 ms connect timeout, and a blocking WebSocket for `exec`. No TLS stack, no async runtime.
+httparse = "1"
+tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
+# `sync`: home-sandboxd streams a tar (gzip accepted too).
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+[dev-dependencies]
+tempfile = "3"
+tar = { version = "0.4", default-features = false }

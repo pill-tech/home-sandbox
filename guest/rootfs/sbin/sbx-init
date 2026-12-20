@@ -1,0 +1,233 @@
+#!/bin/sh
+# /sbin/sbx-init: PID 1 of a Home Sandbox v2 microVM (no initrd).
+#
+# Stage 1 (kernel starts it on the read-only EROFS root /dev/vda):
+#   /dev /proc /sys, the per-VM ext4 upper disk /dev/vdb at /mnt/rw (hard write cap of the VM), an OverlayFS
+#   root (lower = EROFS, upper = /mnt/rw/upper), then pivot_root into it.
+# Stage 2 (same PID, new root): cgroup v2, devpts/shm/run, the /dev/fd and /dev/std{in,out,err} links (no udev or
+#   systemd makes them; never fatal), /var/lib/{docker,containerd} bound straight onto the upper disk (no
+#   overlay-on-overlay; every image layer counts against the cap), eth0 from the kernel's ip=
+#   argument, resolv.conf, the base's /etc/sysctl.d/*.conf (e.g. a base's raised inotify limits; skipped when the
+#   base has none or no sysctl, never fatal), RLIMIT_NOFILE raised to 65536 (never fatal), then exec tini as PID 1.
+# Stage 3 (child of tini): sbx-guest-agent (vsock 5252) and, where docker_autostart() says so, dockerd, each restarted
+#   if it exits. The agent runs with oom_score_adj -1000 and thaws an upper left frozen by a previous agent before it
+#   serves anything (P2-3). A base with /etc/home-sandbox/no-docker-autostart (generic) starts no dockerd (nor its
+#   containerd) unless the kernel command line says sbx.docker=1; sbx.docker=0 keeps any base from starting it. The
+#   sbx.docker=0|1 cmdline is a hook only: home-sandboxd's boot_args() emits a fixed command line and does not set it
+#   today, so in a sandbox dockerd is started by hand or the marker is deleted (from the next boot).
+set -u
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+# -n everywhere: util-linux mount would otherwise try to write /run/mount/utab on the read-only root and fail
+# a mount that the kernel already did. Logs go to stdout: the console in debug boots, /dev/null otherwise
+# (stage1 pins fds 0-2 before anything logs; the open fd survives the /dev move and pivot_root).
+log() { echo "sbx-init: $*" 2>/dev/null; }
+fatal() { log "FATAL: $*"; sleep 2; echo b >/proc/sysrq-trigger 2>/dev/null; exit 1; }
+
+stage1() {
+  # Production boots have no serial device (8250.nr_uarts=0, no console= on the command line): the kernel
+  # then starts init with fds 0-2 either CLOSED (the first sockets the agent or dockerd open would become
+  # fd 0/1/2 and receive stray log writes) or on the invisible VT console tty0. Pin 0-2 to /dev/null
+  # unless a console= was asked for (SBX_DEBUG_CONSOLE=1), before anything else runs.
+  [ -c /dev/null ] || mount -n -t devtmpfs devtmpfs /dev 2>/dev/null || mount -n -t devtmpfs devtmpfs /dev
+  mount -n -t proc proc /proc 2>/dev/null || mount -n -t proc proc /proc || fatal "mount /proc"
+  read -r cmdline </proc/cmdline
+  case " $cmdline " in
+    *" console="*) if (exec 3>/dev/console) 2>/dev/null; then exec </dev/console >/dev/console 2>&1; else exec </dev/null >/dev/null 2>&1; fi ;;
+    *) exec </dev/null >/dev/null 2>&1 ;;
+  esac
+  mount -n -t sysfs sysfs /sys || fatal "mount /sys"
+  mount -n -t devtmpfs devtmpfs /dev 2>/dev/null || true
+  [ -b /dev/vdb ] || fatal "no upper disk /dev/vdb"
+  mount -n -t ext4 -o noatime /dev/vdb /mnt/rw || fatal "mount upper /dev/vdb"
+  mkdir -p /mnt/rw/upper /mnt/rw/work /mnt/rw/docker /mnt/rw/containerd || fatal "upper layout"
+  mount -n --bind / /mnt/lower || fatal "bind lower"
+  mount -n -t overlay overlay -o lowerdir=/mnt/lower,upperdir=/mnt/rw/upper,workdir=/mnt/rw/work /mnt/root ||
+    fatal "mount overlay root"
+  mkdir -p /mnt/root/.oldroot /mnt/root/mnt/rw
+  for m in /dev /proc /sys; do mount -n --move "$m" "/mnt/root$m" || fatal "move $m"; done
+  mount -n --move /mnt/rw /mnt/root/mnt/rw || fatal "move /mnt/rw"
+  cd /mnt/root || fatal "cd new root"
+  pivot_root . .oldroot || fatal "pivot_root"
+  SBX_STAGE=2 exec chroot . /sbin/sbx-init
+}
+
+prefix_of() { # dotted netmask -> prefix length
+  n=0
+  oldifs=$IFS
+  IFS=.
+  # shellcheck disable=SC2086
+  set -- $1
+  IFS=$oldifs
+  for o in "$@"; do
+    case $o in
+      255) n=$((n + 8)) ;; 254) n=$((n + 7)) ;; 252) n=$((n + 6)) ;; 248) n=$((n + 5)) ;;
+      240) n=$((n + 4)) ;; 224) n=$((n + 3)) ;; 192) n=$((n + 2)) ;; 128) n=$((n + 1)) ;;
+    esac
+  done
+  echo "$n"
+}
+
+network() {
+  ip link set lo up
+  mtu=1380 ipcfg=""
+  read -r cmdline </proc/cmdline
+  for a in $cmdline; do
+    case $a in
+      ip=*) ipcfg=${a#ip=} ;;
+      sbx.mtu=*) mtu=${a#sbx.mtu=} ;;
+    esac
+  done
+  if [ -z "$ipcfg" ] || ! ip link show eth0 >/dev/null 2>&1; then
+    log "no ip= or no eth0: networking left down"
+    return 0
+  fi
+  # ip=<client>::<gateway>:<netmask>::<device>:off:<dns>
+  oldifs=$IFS
+  IFS=:
+  # shellcheck disable=SC2086
+  set -- $ipcfg
+  IFS=$oldifs
+  client=${1:-} gw=${3:-} mask=${4:-} dns=${8:-}
+  ip link set eth0 mtu "$mtu"
+  ip addr flush dev eth0
+  ip addr add "$client/$(prefix_of "$mask")" dev eth0
+  ip link set eth0 up
+  ip route replace default via "$gw" dev eth0
+  rm -f /etc/resolv.conf
+  [ -n "$dns" ] && printf 'nameserver %s\noptions edns0\n' "$dns" >/etc/resolv.conf
+  log "eth0 $client/$(prefix_of "$mask") gw $gw dns ${dns:-none} mtu $mtu"
+}
+
+sysctls() { # /etc/sysctl.d/*.conf in name order, like systemd-sysctl; a bad file only logs
+  command -v sysctl >/dev/null 2>&1 || return 0
+  for f in /etc/sysctl.d/*.conf; do
+    [ -f "$f" ] || continue
+    sysctl -q -p "$f" >/dev/null 2>&1 || log "sysctl: $f had errors"
+  done
+}
+
+# The links udev/systemd would make on a normal host: bash process substitution (<(...)) needs /dev/fd, and tools read
+# /dev/stdin or write /dev/stdout. /dev is the devtmpfs Stage 1 moved here (writable, not the read-only lower), and
+# /proc is mounted, so the targets resolve. Idempotent; a link with the wrong target is replaced, and so is a regular
+# file (what `echo x >/dev/stdout` leaves on a devtmpfs that has no link yet); a directory or a device node is left
+# alone, and a failure only logs. dev_links DIR (Stage 2 passes /dev; the build and tests pass a scratch dir).
+dev_links() {
+  dl_dir=${1:-/dev}
+  for dl_pair in fd:/proc/self/fd stdin:/proc/self/fd/0 stdout:/proc/self/fd/1 stderr:/proc/self/fd/2; do
+    dl_name=$dl_dir/${dl_pair%%:*} dl_target=${dl_pair#*:}
+    if [ -L "$dl_name" ] && [ "$(readlink "$dl_name")" = "$dl_target" ]; then continue; fi
+    if [ -e "$dl_name" ] && [ ! -L "$dl_name" ] && [ ! -f "$dl_name" ]; then
+      log "dev_links: $dl_name exists and is not a link or a regular file; left alone"
+      continue
+    fi
+    ln -sfn "$dl_target" "$dl_name" 2>/dev/null || log "dev_links: could not link $dl_name -> $dl_target"
+  done
+  return 0
+}
+
+# RLIMIT_NOFILE: the kernel starts init at 1024 soft / 4096 hard, and tini, the agent, dockerd and every exec
+# inherit it (none of them sets it), which SQLite-heavy test suites run out of. Raise the hard limit first, then the
+# soft one (the soft limit can never be above the hard one, and dash's ulimit -Hn/-Sn set one each); never lower
+# either, and a failure only logs. fs.nr_open (1048576 by default) caps the hard limit. nofile WANT (Stage 2: 65536).
+# shellcheck disable=SC3045 # ulimit -H/-S are not POSIX, but dash (/bin/sh in every base) and busybox sh have both
+nofile() {
+  nf_want=$1
+  for nf_kind in H S; do
+    nf_cur=$(ulimit -"$nf_kind"n 2>/dev/null) || nf_cur=0
+    case $nf_cur in unlimited) continue ;; '' | *[!0-9]*) nf_cur=0 ;; esac
+    [ "$nf_cur" -ge "$nf_want" ] && continue
+    ulimit -"$nf_kind"n "$nf_want" 2>/dev/null || {
+      log "nofile: could not raise the $nf_kind limit from $nf_cur to $nf_want"
+      return 0
+    }
+  done
+  return 0
+}
+
+stage2() {
+  umount -n -l /.oldroot 2>/dev/null || true
+  mountpoint -q /run || mount -n -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run
+  mkdir -p /dev/pts /dev/shm /sys/fs/cgroup
+  mountpoint -q /dev/pts || mount -n -t devpts -o gid=5,mode=620,ptmxmode=666 devpts /dev/pts
+  mountpoint -q /dev/shm || mount -n -t tmpfs -o mode=1777,nosuid,nodev tmpfs /dev/shm
+  dev_links /dev
+  mountpoint -q /sys/fs/cgroup || mount -n -t cgroup2 -o nsdelegate cgroup2 /sys/fs/cgroup || fatal "cgroup2"
+  # Docker and containerd write their layers straight to the capped upper disk.
+  mkdir -p /var/lib/docker /var/lib/containerd /workspace
+  mount -n --bind /mnt/rw/docker /var/lib/docker || fatal "bind /var/lib/docker"
+  mount -n --bind /mnt/rw/containerd /var/lib/containerd || fatal "bind /var/lib/containerd"
+  hostname sbx 2>/dev/null || true
+  network
+  sysctls
+  nofile 65536
+  SBX_STAGE=3 exec /usr/bin/tini -s -- /sbin/sbx-init
+}
+
+supervise() { # supervise NAME CMD...: restart CMD whenever it exits
+  name=$1
+  shift
+  while :; do
+    "$@"
+    log "$name exited ($?); restarting"
+    sleep 1
+  done
+}
+
+agent() { # the guest agent, never the OOM killer's pick (P2-3: it may hold FIFREEZE on the upper). A subshell, so
+  # its exec replaces only itself, never the supervise loop.
+  (
+    echo -1000 >/proc/self/oom_score_adj 2>/dev/null || true
+    exec /usr/local/bin/sbx-guest-agent --sync-root /workspace
+  )
+}
+
+# Whether Stage 3 starts dockerd (exit 0: start it, 1: do not). The kernel command line's sbx.docker=1 / sbx.docker=0
+# decides (the last one given wins; a hook for a future per-sandbox opt-in, not emitted by home-sandboxd's boot_args()
+# today); without either, dockerd starts unless the base carries the marker file (generic: a lightweight thread VM;
+# dockerd is still there to start by hand, on the same config and the capped upper disk, and deleting the marker in a
+# sandbox brings autostart back from its next boot).
+# docker_autostart CMDLINE [MARKER] (Stage 3 passes /proc/cmdline and /etc/home-sandbox/no-docker-autostart; the build
+# and tests pass their own).
+docker_autostart() {
+  da_cmdline=$1
+  da_marker=${2:-/etc/home-sandbox/no-docker-autostart}
+  da_override=""
+  for da_a in $da_cmdline; do
+    case $da_a in
+      sbx.docker=0) da_override=0 ;;
+      sbx.docker=1) da_override=1 ;;
+    esac
+  done
+  case $da_override in
+    1) return 0 ;;
+    0) return 1 ;;
+  esac
+  [ ! -e "$da_marker" ]
+}
+
+stage3() {
+  supervise sbx-guest-agent agent &
+  cmdline=""
+  read -r cmdline </proc/cmdline 2>/dev/null || true
+  if docker_autostart "$cmdline" /etc/home-sandbox/no-docker-autostart; then
+    # OSS Phase 3: a base without Docker Engine (base, dev) asked for it (sbx.docker=1) must not spin supervise's
+    # restart loop on a missing binary.
+    if command -v dockerd >/dev/null 2>&1; then
+      supervise dockerd dockerd --config-file /etc/docker/daemon.json >/var/log/dockerd.log 2>&1 &
+    else
+      log "dockerd not installed; skipping autostart"
+    fi
+  else
+    log "dockerd autostart disabled"
+  fi
+  log "ready"
+  wait
+}
+
+case ${SBX_STAGE:-1} in
+  1) stage1 ;;
+  2) stage2 ;;
+  3) stage3 ;;
+  *) fatal "bad SBX_STAGE" ;;
+esac

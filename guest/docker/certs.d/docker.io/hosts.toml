@@ -1,0 +1,6 @@
+# docker.io through the host zot pull-through cache on br-sbx (anonymous, read-only); falls back to https://registry-1.docker.io.
+server = "https://registry-1.docker.io"
+
+[host."http://10.200.0.1:5000/v2/docker.io"]
+  capabilities = ["pull", "resolve", "referrers"]
+  override_path = true

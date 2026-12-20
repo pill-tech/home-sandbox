@@ -1,0 +1,212 @@
+{
+  "schema": 1,
+  "about": "Canonical pins for every built-in harness the live smoke gate installs and drives (.github/workflows/harness-smoke.yml, pill/scripts/harness-smoke-install.sh, crates/harness/tests/harness_smoke_live.rs). crates/harness/tests/harness_contracts.rs fails CI when a pin here drifts from the code's own pins. openrouter_model is smoke-test plumbing only: it never names a role, thread or product default model.",
+  "openrouter": {
+    "base_url": "https://openrouter.ai/api/v1",
+    "anthropic_base_url": "https://openrouter.ai/api",
+    "chat_base_url": "https://openrouter.ai/api"
+  },
+  "prompt": "Reply with exactly OK and call no tools.",
+  "harnesses": {
+    "antigravity": {
+      "version": "1.5.2",
+      "mode": "live-openrouter",
+      "wire": "acp",
+      "openrouter_model": "google/gemini-2.5-flash-lite",
+      "effort_models": ["gemini-4-hydrogen"],
+      "contract_fixture": "crates/harness/tests/fixtures/contracts/antigravity.json",
+      "install": {
+        "pinned": [
+          {
+            "kind": "archive",
+            "name": "agy_acp_server",
+            "version": "1.5.2",
+            "digest": "sha512",
+            "platforms": {
+              "darwin-aarch64": { "url": "https://dl.google.com/agy-extensions/releases/macos/agy-acp-server-1.5.2-darwin-arm64.zip", "entry": "agy_acp_server.par", "sha512": "4bb27c7e7910a1e505ed97ea03319848141c5eda2e7d3efc08ea9845072467ddfd4966ed1eb010f85dc375ff5b5ee9e8b9834152a334231073f015a825240d6d" },
+              "darwin-x86_64": { "url": "https://dl.google.com/agy-extensions/releases/macos/agy-acp-server-1.5.2-darwin-x86_64.zip", "entry": "agy_acp_server.par", "sha512": "3fc9eb6357e980947c03e887ccdc5bba21ddb820a767ebcaaea82b455045c053642f46518ad7b4cb3337092495c8602f80e102f07d1fce0a9d504127c2a932df" },
+              "linux-x86_64": { "url": "https://dl.google.com/agy-extensions/releases/linux/agy-acp-server-1.5.2-linux-x86_64.zip", "entry": "agy_acp_server.par", "sha512": "edb9c3113b1119c122a427cfaa5164e5c6b77d8b4c183651ebe99459a9b9095be3a5a6fc4f21a338a51bbe447db9197446d0ae8b0c1e5578508b856feb253fd5" },
+              "linux-aarch64": { "url": "https://dl.google.com/agy-extensions/releases/linux/agy-acp-server-1.5.2-linux-arm64.zip", "entry": "agy_acp_server.par", "sha512": "83986a38ee81df7dafd7a2e9eee9d309a6ec953dd5d78fbfbd9f8480f9683562552863e6ba35eb991d66670fb0eb84c21556e6896c486424efcc90da8a7a65e2" }
+            }
+          },
+          {
+            "kind": "archive",
+            "name": "antigravity-cli",
+            "version": "1.5.32",
+            "digest": "sha512",
+            "platforms": {
+              "darwin-aarch64": { "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.32-6473668667244544/darwin-arm/cli_mac_arm64.tar.gz", "entry": "antigravity", "sha512": "deb377d78df310c2a03dfa93092bc56f20db4152a14d9eda9f81615334a2808f3869e27b4ddc63985dcabc23e88169f5b4a73db9aa26f9b93a3a3069dca09ec6" },
+              "darwin-x86_64": { "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.32-6473668667244544/darwin-x64/cli_mac_x64.tar.gz", "entry": "antigravity", "sha512": "22b36c35b05a53ff6c1f5e3b9d078c9d8b868aba2d35130416baed8c66ec8d1105958cc2215453290f642bb080287da4a4858ba5ddcb94c114347c76b9212aa7" },
+              "linux-x86_64": { "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.32-6473668667244544/linux-x64/cli_linux_x64.tar.gz", "entry": "antigravity", "sha512": "f6ad9a71eaedf44327e9923336b5997566d2c42a960871b7dc900b38fd6a8087b37f5d2a69d155ef885292c76de655cd70d0c4c29c9e0f5592bb7f6895125545" },
+              "linux-aarch64": { "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.32-6473668667244544/linux-arm/cli_linux_arm64.tar.gz", "entry": "antigravity", "sha512": "b70c88fcc428517080a2b3978b517a85bcbded6ce90d72feb7b377ee3561536fcb58a18e4a250cc853ca2ee06a338a592541c940ae51c905bf6beec41232ee16" }
+            }
+          }
+        ],
+        "latest": [
+          { "kind": "same-as-pinned", "name": "agy_acp_server", "reason": "the ACP registry's antigravity-acp entry now ships google's CLI, so agy_acp_server has no newer upstream channel to track" },
+          { "kind": "acp-registry", "name": "antigravity-cli", "url": "https://raw.githubusercontent.com/agentclientprotocol/registry/main/antigravity-acp/agent.json" }
+        ]
+      }
+    },
+    "claude-code": {
+      "version": "2.1.351",
+      "mode": "live-openrouter",
+      "wire": "native",
+      "openrouter_model": "anthropic/claude-haiku-5.5",
+      "contract_fixture": "crates/harness/tests/fixtures/contracts/claude-code.json",
+      "install": {
+        "pinned": [ { "kind": "npm", "name": "claude", "package": "@anthropic-ai/claude-code", "version": "2.1.351", "bin": "claude", "integrity": "sha512-zYExm0jknt9dseKfx9Mt39uy7iZq31lchxP1Vxh4sIk0ZOV0qaCCdqA8UNN9zRZ9NA8YpntVtbevpgMrxbismQ==" } ],
+        "latest": [ { "kind": "npm", "name": "claude", "package": "@anthropic-ai/claude-code", "version": "latest", "bin": "claude" } ]
+      }
+    },
+    "codex": {
+      "version": "0.178.0",
+      "mode": "live-openrouter",
+      "wire": "native",
+      "openrouter_model": "openai/gpt-5-nano",
+      "contract_fixture": "crates/harness/tests/fixtures/contracts/codex.json",
+      "install": {
+        "pinned": [ { "kind": "npm", "name": "codex", "package": "@openai/codex", "version": "0.178.0", "bin": "codex", "integrity": "sha512-DuGFizIjJCu0g9bAfstSBgZDlmAj1IxelDnzWQD0yzRp9AZP/ZSYnf8TcoAUA3znmi+kusmAvqZF+gugeB04AQ==" } ],
+        "latest": [ { "kind": "npm", "name": "codex", "package": "@openai/codex", "version": "latest", "bin": "codex" } ]
+      }
+    },
+    "codex-security": {
+      "version": "0.14.1",
+      "mode": "live-openrouter",
+      "wire": "native",
+      "openrouter_model": "openai/gpt-5-nano",
+      "contract_fixture": "crates/harness/tests/fixtures/contracts/codex-security.json",
+      "install": {
+        "pinned": [ { "kind": "npm", "name": "codex-security", "package": "@openai/codex-security", "version": "0.14.1", "bin": "codex-security", "integrity": "sha512-yWQ/qLOqedKqwCLbgUY+VezSwl2LEA1xVtnDX7hnyK0aqGKhh/vGvKTlH1YNtJpO7amhZyTJJx0ObeoQ2DwLNA==" } ],
+        "latest": [ { "kind": "npm", "name": "codex-security", "package": "@openai/codex-security", "version": "latest", "bin": "codex-security" } ]
+      }
+    },
+    "cursor": {
+      "version": "1.0.32",
+      "mode": "handshake-contract",
+      "wire": "native",
+      "openrouter_model": null,
+      "contract_fixture": "crates/harness/tests/fixtures/contracts/cursor.json",
+      "install": {
+        "pinned": [ { "kind": "npm", "name": "cursor-sdk", "package": "@cursor/sdk", "version": "1.0.32", "bin": null, "integrity": "sha512-aimGfsgu4Mp/cZNGT34pY8X4FGTzUPAEnYocYK2o3JqCBiO2RsT9TIrdX9r5gfZ81qkapc66CxatxAN0UZky5A==" } ],
+        "latest": [ { "kind": "npm", "name": "cursor-sdk", "package": "@cursor/sdk", "version": "latest", "bin": null } ]
+      }
+    },
+    "devin": {
+      "version": "3000.17.20",
+      "mode": "handshake-contract",
+      "wire": "acp",
+      "openrouter_model": null,
+      "contract_fixture": "crates/harness/tests/fixtures/contracts/devin.json",
+      "install": {
+        "pinned": [
+          {
+            "kind": "archive",
+            "name": "devin",
+            "version": "3000.17.20",
+            "digest": "sha256",
+            "platforms": {
+              "darwin-aarch64": { "url": "https://static.devin.ai/cli/3000.17.20/devin-3000.17.20-aarch64-apple-darwin.tar.gz", "entry": "bin/devin", "sha256": "3d3d5e31f123eaa31f856cd4eeefa4ebf924642ccc58ad199ba2dc39d8337bce" },
+              "darwin-x86_64": { "url": "https://static.devin.ai/cli/3000.17.20/devin-3000.17.20-x86_64-apple-darwin.tar.gz", "entry": "bin/devin", "sha256": "763534d55761bf8b6587f38acb21fca0dcbd4029c950d2af428d7229b05fb811" },
+              "linux-x86_64": { "url": "https://static.devin.ai/cli/3000.17.20/devin-3000.17.20-x86_64-unknown-linux.tar.gz", "entry": "bin/devin", "sha256": "a78743a1469192f4d747a6bda4b20781b86d1c7820a4f85012eccb0e11edec18" },
+              "linux-aarch64": { "url": "https://static.devin.ai/cli/3000.17.20/devin-3000.17.20-aarch64-unknown-linux.tar.gz", "entry": "bin/devin", "sha256": "5d029c66ba12c87b300fb3b5b1635959a1afde421f2e7925d2857cf770a63125" }
+            }
+          }
+        ],
+        "latest": [ { "kind": "devin-manifest", "name": "devin", "url": "https://static.devin.ai/cli/current/manifest.json", "entry": "bin/devin" } ]
+      }
+    },
+    "fx": {
+      "version": "0.0.20",
+      "mode": "handshake-contract",
+      "wire": "acp",
+      "openrouter_model": null,
+      "contract_fixture": "crates/harness/tests/fixtures/contracts/fx.json",
+      "install": {
+        "pinned": [
+          {
+            "kind": "archive",
+            "name": "fx",
+            "version": "0.0.20",
+            "digest": "sha256",
+            "platforms": {
+              "darwin-aarch64": { "url": "https://releases.fx.sh/v0.0.20/fx-macos-aarch64.tar.gz", "entry": "fx", "sha256": "b0a2a869349ddbbefd6d1002e2a80f14ee89ab9e9d4c310a400fbd6a23260b65" },
+              "darwin-x86_64": { "url": "https://releases.fx.sh/v0.0.20/fx-macos-x86_64.tar.gz", "entry": "fx", "sha256": "d79075bcc168e15dcb79463dd4b067e1202809f927507f36f980a57962f76ec6" },
+              "linux-x86_64": { "url": "https://releases.fx.sh/v0.0.20/fx-linux-x86_64.tar.gz", "entry": "fx", "sha256": "20bd61ac3d0558344d540f114d05088fc9f9f4cfeacfed394e785c9ac5af684a" },
+              "linux-aarch64": { "url": "https://releases.fx.sh/v0.0.20/fx-linux-aarch64.tar.gz", "entry": "fx", "sha256": "cbe0e41a57e031d841f333a83ca18acc3dd0a33943ecbe91a428420a6adb72c8" }
+            }
+          }
+        ],
+        "latest": [ { "kind": "fx-latest", "name": "fx", "url": "https://releases.fx.sh/latest.txt", "entry": "fx" } ]
+      }
+    },
+    "grok": {
+      "version": "1.0.4",
+      "mode": "handshake-contract",
+      "wire": "acp",
+      "openrouter_model": null,
+      "contract_fixture": "crates/harness/tests/fixtures/contracts/grok.json",
+      "install": {
+        "pinned": [ { "kind": "npm", "name": "grok", "package": "@xai-official/grok", "version": "1.0.4", "bin": "grok", "integrity": "sha512-Nu3SFXTqwvCQr/LQFwrQYgngJhUQwX2h9ZSgzW4HowidjbPBWtMVO0xI88d2z6/zlDSNaT5YP/uk+2DthKQMsg==" } ],
+        "latest": [ { "kind": "npm", "name": "grok", "package": "@xai-official/grok", "version": "latest", "bin": "grok" } ]
+      }
+    },
+    "hermes": {
+      "version": "0.19.0",
+      "mode": "live-openrouter",
+      "wire": "acp",
+      "openrouter_model": "google/gemini-2.5-flash-lite",
+      "contract_fixture": "crates/harness/tests/fixtures/contracts/hermes.json",
+      "install": {
+        "pinned": [ { "kind": "pypi", "name": "hermes", "package": "hermes-agent", "extras": "acp", "version": "0.19.0", "bin": "hermes", "wheel": "hermes_agent-0.19.0-py3-none-any.whl", "sha256": "bd0bac012aee38a60894781f4597dc29ee7bedb3448540249921f10d3bef327f" } ],
+        "latest": [ { "kind": "pypi", "name": "hermes", "package": "hermes-agent", "extras": "acp", "version": "latest", "bin": "hermes" } ]
+      }
+    },
+    "muse": {
+      "version": "1.5.0-R11039.1",
+      "mode": "handshake-contract",
+      "wire": "native",
+      "openrouter_model": null,
+      "contract_fixture": "crates/harness/tests/fixtures/contracts/muse.json",
+      "install": {
+        "pinned": [
+          {
+            "kind": "binary",
+            "name": "muse",
+            "version": "1.5.0-R11039.1",
+            "digest": "sha256",
+            "platforms": {
+              "darwin-aarch64": { "url": "https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.5.0-R11039.1&file=muse-aarch64-macos", "sha256": "16bd51c3ffbc175f60537a364c87a5277efa000e68703eaea32312c2d5fab223" },
+              "darwin-x86_64": { "url": "https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.5.0-R11039.1&file=muse-x86-macos", "sha256": "14e76c853b0ed18442eaa94ac6ea8e4682662cf8519ea53566bb8b3dfaed557c" },
+              "linux-x86_64": { "url": "https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.5.0-R11039.1&file=muse-x86-linux", "sha256": "7dba01d1065a465f30db9a2042cc257cfd754975f34313e26f4ae8ab5240428d" },
+              "linux-aarch64": { "url": "https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.5.0-R11039.1&file=muse-aarch64-linux", "sha256": "f93d50f77f28344fe3ca10d15cd31114088e41d269e5b03a89d5362af1698666" }
+            }
+          }
+        ],
+        "latest": [ { "kind": "muse-channel", "name": "muse", "url": "https://api.meta.ai/muse-code/channels/muse-stable" } ]
+      }
+    },
+    "opencode": {
+      "version": "2.6.0",
+      "mode": "live-openrouter",
+      "wire": "native",
+      "openrouter_model": "google/gemini-2.5-flash-lite",
+      "contract_fixture": "crates/harness/tests/fixtures/contracts/opencode.json",
+      "install": {
+        "pinned": [ { "kind": "npm", "name": "opencode", "package": "@opencode/cli", "version": "2.6.0", "bin": "opencode", "integrity": "sha512-BA6BJXP3u7qLybRCYmP2QYJR2X+eb32tRotlKIbmmDvZ7D2FNoYS21lHIj8ukj0Jpm4Fc1Fhnz24Xqdk4VCtOw==" } ],
+        "latest": [ { "kind": "npm", "name": "opencode", "package": "@opencode/cli", "version": "latest", "bin": "opencode" } ]
+      }
+    },
+    "pi": {
+      "version": "1.10.0",
+      "mode": "live-openrouter",
+      "wire": "native",
+      "openrouter_model": "google/gemini-2.5-flash-lite",
+      "contract_fixture": "crates/harness/tests/fixtures/contracts/pi.json",
+      "install": {
+        "pinned": [ { "kind": "npm", "name": "pi", "package": "@earendil-works/pi-coding-agent", "version": "1.10.0", "bin": "pi", "integrity": "sha512-9300XHCA+1ZeRH8QeDhA2JVKhDhRAtyUZ5/goIzDMy0dfmNH+K4/wtLZczrSy10KyULW3c2a6E8XLmHqr6rArg==", "ignore_scripts": true } ],
+        "latest": [ { "kind": "npm", "name": "pi", "package": "@earendil-works/pi-coding-agent", "version": "latest", "bin": "pi", "ignore_scripts": true } ]
+      }
+    }
+  }
+}

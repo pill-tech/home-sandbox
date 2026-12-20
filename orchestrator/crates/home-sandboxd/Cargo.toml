@@ -1,0 +1,45 @@
+[package]
+name = "home-sandboxd"
+description = "Home Sandbox v2 host daemon: Firecracker microVM lifecycle, admission control and a generic sandbox HTTP API"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sbx-proto = { path = "../sbx-proto", features = ["tokio"] }
+sbx-snapstore = { path = "../sbx-snapstore" }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "process", "signal", "sync", "fs"] }
+tokio-stream = "0.1"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+bytes = "1"
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+base64 = "0.22"
+libc.workspace = true
+# Phase 4 HTTPS endpoint proxy: hyper 1.x HTTP/1.1 (server + client, upgrades) over rustls with `ring`
+# (no OpenSSL, no extra shared library on the host).
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+# OSS Phase 2 export / rebase: a stopped sandbox's upper is read with a pure-Rust, read-only ext4 parser (never a host
+# kernel mount); exports are `tar` recompressed with zstd (libzstd compiled in, as in sbx-snapstore).
+ext4-view = "1.0"
+tar = { version = "0.4", default-features = false }
+zstd = { version = "0.13", default-features = false }
+
+[dev-dependencies]
+sbx-guest-agent = { path = "../sbx-guest-agent" }
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+rcgen = "0.13"
+tokio-tungstenite = "0.26"
+# The OpenAPI contract test parses `api/openapi.yaml` (dev-only: never linked into the daemon). serde_norway is the
+# maintained fork of the archived serde_yaml, same API.
+serde_norway = "0.9"

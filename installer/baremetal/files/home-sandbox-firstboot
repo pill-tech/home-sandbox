@@ -1,0 +1,39 @@
+#!/bin/bash
+# home-sandbox-firstboot: run once on the first boot of a host written by wipe-and-install.sh.
+#
+# Joins Tailscale first when wipe-and-install staged an auth key (the key file is deleted after use), then runs
+# the existing-host installer (/opt/home-sandbox/installer/host/install.sh) with the arguments wipe-and-install
+# wrote to /etc/home-sandbox/firstboot.args (one per line, validated by config_parse.py), writes
+# /var/lib/home-sandbox/firstboot.done and disables its own unit. A failure leaves no marker: the unit runs
+# again on the next boot, and `journalctl -u home-sandbox-firstboot` shows why.
+set -euo pipefail
+
+ARGS_FILE=${HS_FIRSTBOOT_ARGS:-/etc/home-sandbox/firstboot.args}
+INSTALL=${HS_FIRSTBOOT_INSTALL:-/opt/home-sandbox/installer/host/install.sh}
+DONE=${HS_FIRSTBOOT_DONE:-/var/lib/home-sandbox/firstboot.done}
+AUTHKEY=${HS_FIRSTBOOT_AUTHKEY:-/etc/home-sandbox/tailscale-authkey}
+
+say() { printf 'home-sandbox-firstboot: %s\n' "$*" >&2; }
+
+if [ -e "$DONE" ]; then say "already done ($DONE)"; exit 0; fi
+[ -r "$ARGS_FILE" ] || { say "missing $ARGS_FILE"; exit 1; }
+[ -r "$INSTALL" ] || { say "missing $INSTALL"; exit 1; }
+args=()
+while IFS= read -r a || [ -n "$a" ]; do
+  [ -n "$a" ] || continue
+  [[ $a =~ ^[A-Za-z0-9._:/@+=,-]+$ ]] || { say "refusing an unexpected argument in $ARGS_FILE"; exit 1; }
+  args+=("$a")
+done <"$ARGS_FILE"
+
+if [ -s "$AUTHKEY" ]; then
+  say "joining Tailscale (auth key from $AUTHKEY, never printed)"
+  tailscale up --auth-key="file:$AUTHKEY" --hostname="$(hostname)"
+  rm -f "$AUTHKEY"
+fi
+
+say "running $INSTALL ${args[*]}"
+sh "$INSTALL" "${args[@]}"
+install -d -m 0755 "$(dirname "$DONE")"
+date -u +%Y-%m-%dT%H:%M:%SZ >"$DONE"
+systemctl disable home-sandbox-firstboot.service >/dev/null 2>&1 || true
+say "done"

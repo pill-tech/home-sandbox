@@ -1,0 +1,23 @@
+[Unit]
+Description=Home Sandbox: sandbox bridge isolation and egress (profile from /etc/home-sandbox/egress.env)
+# The bridge firewall must exist before anything can attach a sandbox to the bridge. network-online is a best effort
+# (the uplink's default route usually exists by then); `up` never fails for want of it: direct-nat brings up the
+# bridge, its table and bridge forwarding, warns, and the guard timer adds the uplink once the route exists (#691 P1-2).
+# Ordering only (no dependency): when libvirt is installed, its host forwarding (conf.all.forwarding=1) is already set
+# when `up` looks, so no uplink transit lock is laid under it (#706 P1-A). Never after docker.service (#714 n2): moby's
+# unit is Type=notify with TimeoutStartSec=0, so a hung dockerd would hold this unit, and home-sandboxd behind it, at
+# boot forever. When Docker turns forwarding on later, home-sandbox-egress-guard.timer's `ensure` drops the lock.
+After=network.target network-online.target nftables.service systemd-networkd.service libvirtd.service
+Wants=network.target network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/home-sandbox-egress up
+ExecReload=/usr/local/sbin/home-sandbox-egress up
+# Stop closes egress only; the bridge and its isolation table stay (see `home-sandbox-egress down --all`).
+ExecStop=/usr/local/sbin/home-sandbox-egress down
+TimeoutStartSec=90
+
+[Install]
+WantedBy=multi-user.target

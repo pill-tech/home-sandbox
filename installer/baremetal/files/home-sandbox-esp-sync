@@ -1,0 +1,183 @@
+#!/bin/bash
+# home-sandbox-esp-sync [sync|check] [--dry-run]: keep both ESPs of a dual-disk Home Sandbox host bootable alone.
+#
+# Source of truth is the ESP mounted at /boot/efi. For every other partition labelled hs-esp (any disk type:
+# NVMe, VirtIO, SATA/SCSI) whose PARTUUID wipe-and-install.sh recorded in /etc/home-sandbox/esp-partuuids (the ESPs
+# it created on this host's disks; P2-6: a former Home Sandbox disk attached later also carries hs-esp, and is
+# never written to or given a boot entry). Without that file (or with no PARTUUID in it) nothing is touched. For
+# each of those ESPs:
+#   * copy every file that differs (atomic per file: write .hs-new, then rename);
+#   * make sure the removable path EFI/BOOT/BOOTX64.EFI (shim) + grubx64.efi + mmx64.efi exists on each ESP,
+#     so the firmware boots either disk even without NVRAM entries;
+#   * make sure each ESP has a UEFI boot entry (ubuntu-disk0 / ubuntu-disk1 -> \EFI\ubuntu\shimx64.efi) and that
+#     they come first in BootOrder.
+# Runs from home-sandbox-esp-sync.timer (5 min after boot, then daily) and after every dpkg run
+# (apt hook 99home-sandbox-esp-sync), i.e. right after grub/shim updates. `check` changes nothing.
+set -uo pipefail
+
+SRC=${HS_ESP_SRC:-/boot/efi}
+DRY=0
+MODE=sync
+RUN=/run/home-sandbox
+ALLOW=${HS_ESP_PARTUUIDS:-/etc/home-sandbox/esp-partuuids}
+LOCK=${HS_ESP_LOCK:-/run/lock/home-sandbox-esp-sync.lock}
+LOCK_WAIT=${HS_ESP_LOCK_WAIT:-120}
+LOADER='\EFI\ubuntu\shimx64.efi'
+
+say() { printf 'esp-sync: %s\n' "$*" >&2; logger -t home-sandbox-esp-sync "$*" 2>/dev/null || true; }
+run() {
+  if [ "$DRY" = 1 ]; then printf 'DRY-RUN:' >&2; printf ' %q' "$@" >&2; printf '\n' >&2; return 0; fi
+  "$@"
+}
+
+# kv LINE KEY: value of KEY="value" in lsblk -P output.
+kv() {
+  local re="(^|[[:space:]])$2=\"([^\"]*)\""
+  if [[ $1 =~ $re ]]; then printf '%s' "${BASH_REMATCH[2]}"; fi
+}
+
+# allowed: the installed ESPs' PARTUUIDs (lowercase), one per line; empty when the list is missing or holds none.
+allowed() {
+  [ -r "$ALLOW" ] || return 0
+  grep -E '^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$' "$ALLOW" | tr '[:upper:]' '[:lower:]' || true
+}
+
+# esp_parts: "PARTITION DISK" for every hs-esp partition whose PARTUUID is in $ALLOW, in disk order. Others are
+# reported and skipped.
+esp_parts() {
+  local allow line name type pk label pu
+  allow=$(allowed)
+  if [ -z "$allow" ]; then
+    say "no installed ESP PARTUUIDs in $ALLOW: touching no ESP"
+    return 0
+  fi
+  while IFS= read -r line; do
+    name=$(kv "$line" NAME) type=$(kv "$line" TYPE) pk=$(kv "$line" PKNAME) label=$(kv "$line" PARTLABEL) pu=$(kv "$line" PARTUUID)
+    [ "$type" = part ] || continue
+    # lsblk takes labels from udev; without udev (rescue shells, containers) read the partition table itself.
+    [ -n "$label" ] || label=$(blkid -p -s PART_ENTRY_NAME -o value "$name" 2>/dev/null || true)
+    [ "$label" = hs-esp ] || continue
+    [ -n "$pu" ] || pu=$(blkid -p -s PART_ENTRY_UUID -o value "$name" 2>/dev/null || true)
+    pu=$(printf '%s' "$pu" | tr '[:upper:]' '[:lower:]')
+    if [ -n "$pu" ] && grep -qxF -- "$pu" <<<"$allow"; then
+      printf '%s %s\n' "$name" "$pk"
+    else
+      say "ignoring $name (${pk:-?}): labelled hs-esp but not one of this host's installed ESPs ($ALLOW)"
+    fi
+  done < <(lsblk -nPpo NAME,TYPE,PKNAME,PARTLABEL,PARTUUID 2>/dev/null) | sort
+}
+
+sync_tree() {
+  local src=$1 dst=$2 f rel n=0
+  while IFS= read -r -d '' f; do
+    rel=${f#"$src"/}
+    if ! cmp -s "$f" "$dst/$rel"; then
+      run mkdir -p "$(dirname "$dst/$rel")"
+      if run cp -f "$f" "$dst/$rel.hs-new" && run mv -f "$dst/$rel.hs-new" "$dst/$rel"; then n=$((n + 1)); fi
+    fi
+  done < <(find "$src" -type f -print0)
+  echo "$n"
+}
+
+ensure_removable() {
+  local d=$1 pair from to
+  [ -s "$d/EFI/ubuntu/shimx64.efi" ] || { say "no EFI/ubuntu/shimx64.efi on $d"; return 1; }
+  for pair in shimx64.efi:BOOTX64.EFI grubx64.efi:grubx64.efi mmx64.efi:mmx64.efi; do
+    from=$d/EFI/ubuntu/${pair%%:*}
+    to=$d/EFI/BOOT/${pair#*:}
+    [ -s "$from" ] || continue
+    if ! cmp -s "$from" "$to"; then
+      run mkdir -p "$d/EFI/BOOT"
+      run cp -f "$from" "$to.hs-new" && run mv -f "$to.hs-new" "$to"
+    fi
+  done
+  return 0
+}
+
+has_removable() { [ -s "$1/EFI/BOOT/BOOTX64.EFI" ]; }
+
+with_esp() {
+  local dev=$1 mnt rc own=0
+  shift
+  mnt=$(findmnt -n -o TARGET --source "$dev" 2>/dev/null | head -1)
+  if [ -z "$mnt" ]; then
+    mnt=$RUN/esp-${dev##*/}
+    mkdir -p "$mnt"
+    mount -t vfat -o rw,umask=0077 "$dev" "$mnt" 2>/dev/null || return 1
+    own=1
+  fi
+  "$@" "$mnt"
+  rc=$?
+  if [ "$own" = 1 ]; then sync; umount "$mnt" 2>/dev/null; rmdir "$mnt" 2>/dev/null; fi
+  return $rc
+}
+
+efi_ok() { [ -d /sys/firmware/efi/efivars ] && efibootmgr >/dev/null 2>&1; }
+entry_num() {
+  local puuid
+  puuid=$(blkid -o value -s PARTUUID "$1")
+  [ -n "$puuid" ] || return 1
+  efibootmgr -v 2>/dev/null | grep -i "$puuid" | grep -i 'shimx64' | sed -n 's/^Boot\([0-9A-Fa-f]\{4\}\).*/\1/p' | head -1
+}
+
+fix_entries() {
+  local dev disk idx=0 num nums="" order rest
+  efi_ok || { say "UEFI variables not reachable; skipping boot entries"; return 0; }
+  while read -r dev disk; do
+    num=$(entry_num "$dev")
+    if [ -z "$num" ]; then
+      say "adding UEFI boot entry ubuntu-disk$idx for $dev"
+      run efibootmgr -q -c -d "$disk" -p 1 -L "ubuntu-disk$idx" -l "$LOADER" || say "could not add an entry for $dev"
+      [ "$DRY" = 1 ] || num=$(entry_num "$dev")
+    fi
+    [ -n "$num" ] && nums="$nums${nums:+,}$num"
+    idx=$((idx + 1))
+  done < <(esp_parts)
+  [ -n "$nums" ] || return 0
+  order=$(efibootmgr 2>/dev/null | sed -n 's/^BootOrder: //p')
+  rest=$(printf '%s\n' "$order" | tr ',' '\n' | grep -vxF -f <(printf '%s\n' "${nums//,/$'\n'}") | paste -sd, - || true)
+  if [ "$order" != "$nums${rest:+,$rest}" ]; then run efibootmgr -q -o "$nums${rest:+,$rest}"; fi
+}
+
+check() {
+  local dev disk bad=0 n=0
+  while read -r dev disk; do
+    n=$((n + 1))
+    if with_esp "$dev" has_removable; then echo "PASS esp: $dev has EFI/BOOT/BOOTX64.EFI"; else echo "FAIL esp: $dev lacks the removable path"; bad=1; fi
+    if efi_ok; then
+      if [ -n "$(entry_num "$dev")" ]; then echo "PASS esp: $dev ($disk) has a UEFI boot entry"; else echo "FAIL esp: no UEFI boot entry for $dev"; bad=1; fi
+    fi
+  done < <(esp_parts)
+  [ -n "$(allowed)" ] || echo "FAIL esp: no installed ESP PARTUUIDs in $ALLOW"
+  [ "$n" -eq 2 ] && echo "PASS esp: two installed hs-esp partitions" || { echo "FAIL esp: expected two installed hs-esp partitions, found $n"; bad=1; }
+  return $bad
+}
+
+main() {
+  local srcdev dev disk n a
+  for a in "$@"; do
+    case $a in
+      --dry-run) DRY=1 ;;
+      sync | check) MODE=$a ;;
+      --quiet) ;;
+      *) echo "usage: home-sandbox-esp-sync [sync|check] [--dry-run]" >&2; exit 2 ;;
+    esac
+  done
+  if [ "$MODE" = check ]; then check; exit $?; fi
+  mkdir -p "$(dirname "$LOCK")"
+  exec 9>"$LOCK"
+  if ! flock -w "$LOCK_WAIT" 9; then say "another esp-sync still holds $LOCK after ${LOCK_WAIT}s; not syncing"; exit 1; fi
+  mountpoint -q "$SRC" || { say "$SRC is not mounted; nothing to sync from"; exit 0; }
+  srcdev=$(findmnt -n -o SOURCE "$SRC")
+  ensure_removable "$SRC" || true
+  while read -r dev disk; do
+    [ "$dev" = "$srcdev" ] && continue
+    n=$(with_esp "$dev" sync_tree "$SRC") || { say "could not mount $dev ($disk)"; continue; }
+    [ "${n:-0}" != 0 ] && say "copied $n file(s) to $dev"
+    with_esp "$dev" ensure_removable >/dev/null || true
+  done < <(esp_parts)
+  fix_entries
+  exit 0
+}
+
+if [ -z "${HS_SOURCE_ONLY:-}" ]; then main "$@"; fi

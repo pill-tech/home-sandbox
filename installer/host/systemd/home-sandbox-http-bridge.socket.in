@@ -1,0 +1,20 @@
+[Unit]
+Description=Home Sandbox: HTTP allow-list bridge socket on the sandbox bridge (@BRIDGE_IP@:@PORT@)
+DefaultDependencies=no
+Requires=sysinit.target home-sandbox-egress.service
+After=sysinit.target home-sandbox-egress.service
+Before=shutdown.target
+Conflicts=shutdown.target
+PartOf=home-sandbox-egress.service
+ConditionPathExists=/usr/local/bin/home-sandbox-http-bridge-proxy
+
+[Socket]
+ListenStream=@BRIDGE_IP@:@PORT@
+BindToDevice=@BRIDGE@
+Accept=no
+# Only sandboxes may connect.
+IPAddressDeny=any
+IPAddressAllow=@SUBNET@
+
+[Install]
+WantedBy=home-sandbox-egress.service

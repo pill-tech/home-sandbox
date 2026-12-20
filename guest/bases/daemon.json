@@ -1,0 +1,22 @@
+{
+  "features": {
+    "containerd-snapshotter": true
+  },
+  "mtu": 1380,
+  "default-network-opts": {
+    "bridge": {
+      "com.docker.network.driver.mtu": "1380"
+    }
+  },
+  "default-address-pools": [
+    {
+      "base": "172.80.0.0/12",
+      "size": 24
+    }
+  ],
+  "log-driver": "json-file",
+  "log-opts": {
+    "max-size": "50m",
+    "max-file": "3"
+  }
+}

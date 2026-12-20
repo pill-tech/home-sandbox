@@ -1,0 +1,6 @@
+# quay.io through the host zot pull-through cache on br-sbx (anonymous, read-only); falls back to https://quay.io.
+server = "https://quay.io"
+
+[host."http://10.200.0.1:5000/v2/quay.io"]
+  capabilities = ["pull", "resolve", "referrers"]
+  override_path = true

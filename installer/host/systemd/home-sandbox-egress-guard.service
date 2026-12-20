@@ -1,0 +1,11 @@
+[Unit]
+Description=Home Sandbox: repair the sandbox bridge and egress path if anything removed a piece
+# No Requisite=: the guard is what repairs egress (a boot before the DHCP lease, a removed piece), so it also runs when
+# home-sandbox-egress.service failed (#691 P1-2). It skips only a cleanly stopped one (`systemctl stop` is an
+# operator's choice to close egress; the guard must not undo it).
+After=home-sandbox-egress.service
+
+[Service]
+Type=oneshot
+ExecCondition=/bin/sh -c 'systemctl is-active -q home-sandbox-egress.service || systemctl is-failed -q home-sandbox-egress.service'
+ExecStart=/usr/local/sbin/home-sandbox-egress ensure

@@ -1,0 +1,67 @@
+#!/bin/sh
+# agy-smoke ACP_VERSION CLI_VERSION: the Antigravity adapters baked into /opt/pill-harnesses/adapters run the way
+# Pill's sandbox server runs them: as uid 0 with a cleared environment (env -i), nothing signed in. Run by the
+# base's Dockerfile right after it installs them, and again on every built base under `docker run --network none`
+# (offline). Checks, each exactly:
+#   agy_acp_server.par --version   a `Build label: ACP_VERSION` line (what Pill's antigravity_build_version() reads)
+#   antigravity --version          `CLI_VERSION` alone
+#   ACP initialize, both servers   protocolVersion 1 and agentInfo.version = the pin: agy_acp_server.par --uid= (Pill's
+#                                  linux launch args, ANTIGRAVITY_HARNESS_PATH at its localharness_external sibling)
+#                                  and `antigravity acp` (Pill's gateway turns)
+# HOME and TMPDIR are /tmp/agy-test, which is removed after (with any /root/.gemini); whatever else the servers left
+# in /tmp is removed too, and /tmp must be as it was. No network or login is needed by any of it.
+set -eu
+[ $# = 2 ] || { echo "usage: agy-smoke ACP_VERSION CLI_VERSION" >&2; exit 2; }
+A=/opt/pill-harnesses/adapters
+acp=$A/antigravity-acp/$1
+cli=$A/antigravity-cli/$2
+h=/tmp/agy-test
+fail() { echo "agy-smoke: FAIL $*" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || fail "not uid 0 (Pill's sandbox server runs its harnesses as root)"
+cd /
+before=$(ls -A /tmp)
+rm -rf "$h" && mkdir -m 0700 "$h"
+clean() { env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$h" TMPDIR="$h" "$@"; }
+v=$(cd "$h" && clean timeout 120 "$acp/agy_acp_server.par" --version 2>&1) || fail "agy_acp_server.par --version: $v"
+printf '%s\n' "$v" | grep -qxF "Build label: $1" || fail "agy_acp_server.par is not Build label: $1: $v"
+v=$(cd "$h" && clean timeout 120 "$cli/antigravity" --version 2>&1) || fail "antigravity --version: $v"
+[ "$v" = "$2" ] || fail "antigravity --version is '$v', not $2"
+# The ACP handshake: one initialize request on stdin, its answer read from stdout within 90 s, then the server is
+# stopped. python3 -I (the image's own; no fetcher in a base), its environment the cleared one above. The server runs
+# in a session of its own, so the whole group is killed after (a helper it started cannot outlive it and race the
+# cleanup below); its stderr goes to an unlinked file in TMPDIR ($h), so however much it writes it never blocks.
+init='import json, os, selectors, signal, subprocess, sys, tempfile
+want, cmd = sys.argv[1], sys.argv[2:]
+env = dict(os.environ)
+if cmd[0].endswith("/agy_acp_server.par"):
+    env.update(ANTIGRAVITY_HARNESS_PATH=os.path.join(os.path.dirname(cmd[0]), "localharness_external"), PYTHONUNBUFFERED="1")
+errf = tempfile.TemporaryFile()
+p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errf, env=env, start_new_session=True)
+req = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities":
+       {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}}}
+p.stdin.write((json.dumps(req) + "\n").encode()); p.stdin.flush()
+sel = selectors.DefaultSelector(); sel.register(p.stdout, selectors.EVENT_READ)
+line = p.stdout.readline() if sel.select(90) else b""
+try:
+    os.killpg(p.pid, signal.SIGKILL)
+except ProcessLookupError:
+    pass
+p.wait(timeout=30)
+errf.seek(0); err = errf.read()
+try:
+    r = json.loads(line)["result"]
+    ok = r["protocolVersion"] == 1 and r["agentInfo"]["version"] == want
+except Exception:
+    ok = False
+if not ok:
+    sys.exit(f"{cmd[0]}: no initialize result for {want}: {line[:400]!r} {err[-400:]!r}")
+print(r["agentInfo"]["name"] + " " + want + ": initialize ok")'
+o=$(cd "$h" && clean timeout 180 python3 -I -c "$init" "$1" "$acp/agy_acp_server.par" --uid= 2>&1) || fail "$o"
+o2=$(cd "$h" && clean timeout 180 python3 -I -c "$init" "$2" "$cli/antigravity" acp 2>&1) || fail "$o2"
+rm -rf "$h" /root/.gemini
+for f in /tmp/* /tmp/.[!.]* /tmp/..?*; do
+  [ -e "$f" ] || [ -L "$f" ] || continue
+  printf '%s\n' "$before" | grep -qxF "${f#/tmp/}" || rm -rf "$f"
+done
+[ "$(ls -A /tmp)" = "$before" ] || fail "/tmp is not as it was"
+echo "agy-smoke: OK: Build label: $1, antigravity $2; $o; $o2"

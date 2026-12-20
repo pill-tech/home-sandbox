@@ -1,0 +1,18 @@
+[Unit]
+Description=Home Sandbox: first-boot install of the sandbox host (runs once)
+Documentation=file:/opt/home-sandbox/installer/baremetal/README.md
+Wants=network-online.target
+After=network-online.target local-fs.target tailscaled.service
+RequiresMountsFor=/srv/sandbox
+ConditionPathExists=!/var/lib/home-sandbox/firstboot.done
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/home-sandbox-firstboot
+RemainAfterExit=yes
+TimeoutStartSec=2h
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target
