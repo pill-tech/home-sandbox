@@ -1863,20 +1863,24 @@ mod tests {
 
     /// P2-2: the e2fsck of a guest-built file system runs at +500 like a VMM, under both policies. Not ignored: as
     /// uid 0 (Home Sandbox jobs) `cargo test` also covers the real root -> fsck uid drop, which only passes if the
-    /// raise runs before setuid (after it, /proc/self is root-owned and the spawn fails with EACCES).
+    /// raise runs before setuid (after it, /proc/self is root-owned and the spawn fails with EACCES). A re-exec of
+    /// this test staged at 501 proves fsck_clone itself writes the 500, on any runner with floor <= 500 (GitHub-hosted
+    /// runners start at 500, where an inherited 500 would otherwise pass).
     #[test]
     fn fsck_raises_the_oom_bias_before_the_uid_drop() {
         use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::CommandExt;
+        const STAGE_501: &str = "HSBX_TEST_FSCK_OOM_STAGE_501";
         if !Path::new("/proc/self/oom_score_adj").exists() || !Path::new("/bin/grep").exists() {
             eprintln!("skipping: needs Linux /proc");
             return;
         }
         let own = std::fs::read_to_string("/proc/self/oom_score_adj").unwrap();
-        assert_ne!(
-            own.trim(),
-            "500",
-            "the runner is already at +500: this would prove nothing"
-        );
+        eprintln!("runner oom_score_adj={}", own.trim());
+        let staged = std::env::var_os(STAGE_501).is_some();
+        if staged {
+            assert_eq!(own.trim(), "501", "the re-exec was not staged at 501");
+        }
         let tmp = tempfile::tempdir_in("/tmp").unwrap();
         let img = tmp.path().join("snap-oom.ext4");
         let mut b = vec![0u8; 4096];
@@ -1902,6 +1906,51 @@ mod tests {
         } else {
             eprintln!("not root: the PerVm uid-drop half runs only as uid 0");
         }
+        if staged {
+            return;
+        }
+        // From a 501 stage an e2fsck at 500 can only be fsck_clone's own write, never inheritance. Raising needs no
+        // capability, and lowering 501 -> 500 is allowed for any floor <= 500 (as root it is CAP_SYS_RESOURCE).
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.env(STAGE_501, "1").args([
+            "--exact",
+            "storage::tests::fsck_raises_the_oom_bias_before_the_uid_drop",
+            "--nocapture",
+        ]);
+        // SAFETY: write_own_oom_score_adj only issues async-signal-safe syscalls (open/write/close).
+        unsafe {
+            cmd.pre_exec(|| crate::backend::write_own_oom_score_adj(b"501\n"));
+        }
+        let out = cmd.output().expect("re-exec the test binary");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "501-staged run failed:\n{stdout}\n{stderr}");
+        // Not "0 passed" (a renamed test would filter to nothing and still exit 0).
+        assert!(
+            stdout.contains("1 passed"),
+            "501-staged run ran no test:\n{stdout}\n{stderr}"
+        );
+        let seen = |l: &&str| l.contains("runner oom_score_adj=") || l.contains("test result:");
+        for l in stderr.lines().chain(stdout.lines()).filter(seen) {
+            eprintln!("501-staged re-exec: {l}");
+        }
+    }
+
+    /// Call-site pin, on every platform and uid (the PerVm uid drop above runs only as root): in the shipped source,
+    /// fsck_clone's pre_exec raises the OOM bias before it changes uid.
+    #[test]
+    fn fsck_clone_raises_the_oom_bias_before_setuid_in_source() {
+        const SRC: &str = include_str!("storage.rs");
+        let start = SRC
+            .find("\npub fn fsck_clone(")
+            .expect("pub fn fsck_clone( in storage.rs");
+        let body = &SRC[start..];
+        let body = &body[..body.find("\n}\n").expect("end of fsck_clone")];
+        let raise = body
+            .find("crate::backend::raise_child_oom_score_adj()?")
+            .expect("fsck_clone raises the OOM bias");
+        let setuid = body.find("libc::setuid(").expect("fsck_clone calls setuid");
+        assert!(raise < setuid, "fsck_clone must raise the OOM bias before setuid");
     }
 
     #[test]

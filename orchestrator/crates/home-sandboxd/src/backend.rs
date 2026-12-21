@@ -534,18 +534,24 @@ impl FirecrackerBackend {
 /// Async-signal-safe: open/write/close of static buffers, errno read before close, no allocation, so it may run
 /// in a `pre_exec` hook.
 pub(crate) fn raise_child_oom_score_adj() -> std::io::Result<()> {
+    write_own_oom_score_adj(b"500\n")
+}
+
+/// Writes `value` (ASCII decimal, newline-terminated) to /proc/self/oom_score_adj. The one write path behind
+/// raise_child_oom_score_adj; same async-signal-safety. Split out (crate-visible for storage.rs tests) so the tests
+/// can prove the hook really writes even on a runner already at +500, by staging the child at 501 first.
+pub(crate) fn write_own_oom_score_adj(value: &[u8]) -> std::io::Result<()> {
     const PATH: &[u8] = b"/proc/self/oom_score_adj\0";
-    const VALUE: &[u8] = b"500\n";
-    // SAFETY: PATH is NUL-terminated; VALUE is a valid buffer of VALUE.len() bytes; fd is closed on every path.
+    // SAFETY: PATH is NUL-terminated; value is a valid buffer of value.len() bytes; fd is closed on every path.
     unsafe {
         let fd = libc::open(PATH.as_ptr().cast(), libc::O_WRONLY | libc::O_CLOEXEC);
         if fd < 0 {
             return Err(std::io::Error::last_os_error());
         }
-        let n = libc::write(fd, VALUE.as_ptr().cast(), VALUE.len());
+        let n = libc::write(fd, value.as_ptr().cast(), value.len());
         let err = std::io::Error::last_os_error();
         libc::close(fd);
-        if n != VALUE.len() as isize {
+        if n != value.len() as isize {
             return Err(err);
         }
     }
@@ -1273,19 +1279,29 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn guest_children_are_raised_to_500_before_the_uid_drop() {
-        // Negative control: a child spawned without the hook keeps the runner's bias (0 for a default-bias runner,
-        // as home-sandboxd is), so the 500 below comes from the hook and nothing else.
         let own = std::fs::read_to_string("/proc/self/oom_score_adj")
             .unwrap()
             .trim()
             .to_string();
-        assert_ne!(
-            own, "500",
-            "the test runner itself is already at +500: the checks below would prove nothing"
-        );
+        // Negative control: a child spawned without the hook keeps the runner's bias. On a default-bias runner (0,
+        // as home-sandboxd is) the 500 after it comes from the hook and nothing else. A runner already at +500
+        // (GitHub-hosted runners: actions/runner writes 500 unprivileged, so the floor stays 0) cannot tell a write
+        // from inheritance here; the 501-stage proof below covers it.
+        eprintln!("runner oom_score_adj={own}");
         assert_eq!(child_oom_score_adj(None), own);
-        // The hook alone raises the exec'd child to 500.
         assert_eq!(child_oom_score_adj(Some(raise_child_oom_score_adj)), "500");
+        // Write proof that holds on any runner with floor <= 500: a hook that stages the child at 501 (raising needs
+        // no capability) and then calls raise_child_oom_score_adj execs at 500, so that function wrote it. The 501
+        // stage alone reads 501, so write_own_oom_score_adj honors its argument (the stage is a real 501).
+        fn stage_501() -> std::io::Result<()> {
+            write_own_oom_score_adj(b"501\n")
+        }
+        fn stage_501_then_raise() -> std::io::Result<()> {
+            stage_501()?;
+            raise_child_oom_score_adj()
+        }
+        assert_eq!(child_oom_score_adj(Some(stage_501)), "501");
+        assert_eq!(child_oom_score_adj(Some(stage_501_then_raise)), "500");
         // As root, drop_privileges does a real 0 -> 65534 uid/gid drop. The child still reads 500, which proves the
         // raise runs before setuid: moved after it, the write hits a non-dumpable, root-owned /proc/self, fails with
         // EACCES and the spawn fails. setgroups needs CAP_SETGID, so this runs only as root (Home Sandbox jobs do).
@@ -1295,6 +1311,12 @@ mod tests {
                 drop_privileges(65534, 65534, &[])
             }
             assert_eq!(child_oom_score_adj(Some(drop_to_nobody)), "500");
+            // Same from a 501 stage, so the 500 is drop_privileges' own write even for a root runner at +500.
+            fn stage_501_then_drop() -> std::io::Result<()> {
+                stage_501()?;
+                drop_to_nobody()
+            }
+            assert_eq!(child_oom_score_adj(Some(stage_501_then_drop)), "500");
             // P2-1 floor: the uid-65534 child can never lower itself below 0, which needs CAP_SYS_RESOURCE. (Its
             // inherited oom_score_adj_min is 0 under home-sandboxd, which lacks CAP_SYS_RESOURCE; here the root
             // runner holds it, so the raise also lifted the floor to 500. -1 is refused either way.) Positive
@@ -1316,6 +1338,27 @@ mod tests {
                 "{below:?}"
             );
         }
+    }
+
+    /// Call-site pin, on every platform and uid (the behavioral proof above needs root for drop_privileges): in the
+    /// shipped source, drop_privileges raises the OOM bias before it changes uid. Moved after setuid, the write would
+    /// fail with EACCES and no VMM would start.
+    #[test]
+    fn drop_privileges_raises_the_oom_bias_before_setuid_in_source() {
+        const SRC: &str = include_str!("backend.rs");
+        let start = SRC
+            .find("\nfn drop_privileges(")
+            .expect("fn drop_privileges( in backend.rs");
+        let body = &SRC[start..];
+        let body = &body[..body.find("\n}\n").expect("end of drop_privileges")];
+        let raise = body
+            .find("raise_child_oom_score_adj()?")
+            .expect("drop_privileges raises the OOM bias");
+        let setuid = body.find("libc::setuid(").expect("drop_privileges calls setuid");
+        assert!(
+            raise < setuid,
+            "drop_privileges must raise the OOM bias before setuid"
+        );
     }
 
     #[tokio::test]
