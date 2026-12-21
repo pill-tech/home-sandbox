@@ -639,7 +639,17 @@ paths:
       summary: An HTTPS URL for a port of a running sandbox.
       description: |
         Private unless `public` (only for a sandbox created with `inbound: open`). A private URL carries its key:
-        it is returned here and nowhere else.
+        it is returned here and nowhere else. A request with a valid private `?_token=` also sets an `HttpOnly;
+        Secure; SameSite=Lax` host-scoped session cookie (`__Host-hsbx_ep`) that authenticates later relative HTTP
+        and WebSocket requests without the key, until the sandbox stops. All private endpoints share one origin,
+        so a browser profile holds one such session at a time: opening another private URL switches the cookie
+        (and every open tab's later relative requests) to that endpoint, and top-level `GET` navigations from
+        other sites carry it too. A cookie-authenticated request is refused (`403`) unless it is same-origin
+        (its `Origin`, when sent, is the endpoint's own, or `null` with `Sec-Fetch-Site: same-origin`; its
+        `Sec-Fetch-Site`, when sent, is `same-origin` or `none`) or a top-level document navigation; requests carrying neither header (non-browser clients) are
+        allowed. The private listener also refuses `Service-Worker` requests (`403`) and request-targets not
+        in origin form (`400`), and no listener forwards `_token` in a `Referer` or the proxy's cookie to a
+        guest.
       requestBody:
         required: true
         content:

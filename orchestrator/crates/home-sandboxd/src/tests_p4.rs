@@ -1,7 +1,7 @@
 //! Phase 4 API tests against the mock backend: `resume`'s state machine (#36 m6 re-chown, admission without counting
 //! the disk twice, expiry), HTTPS endpoints through the real guest agent's `TcpConnect` tunnel (private `_token` auth
-//! and stripping, WebSocket upgrade, public ports, inbound policy, revocation, certificate reload), the pause sentinel,
-//! `ttl_s` and `isolated`.
+//! and stripping, the `__Host-hsbx_ep` session cookie and its isolation from guests, WebSocket upgrade, public ports,
+//! inbound policy, revocation, certificate reload), the pause sentinel, `ttl_s` and `isolated`.
 
 use crate::tests::*;
 use axum::http::StatusCode;
@@ -2321,18 +2321,42 @@ async fn tls_to(
         .unwrap()
 }
 
-async fn https_get(
-    port: u16,
-    ca: &CertificateDer<'static>,
-    pq: &str,
-    headers: &[(&str, &str)],
-) -> (StatusCode, String) {
+type Sender = hyper::client::conn::http1::SendRequest<Empty<Bytes>>;
+
+/// One client connection (HTTP/1.1, kept alive across the requests sent on it).
+async fn https_conn(port: u16, ca: &CertificateDer<'static>) -> Sender {
     let tls = tls_to(port, ca).await;
-    let (mut sender, conn) = hyper::client::conn::http1::handshake::<_, Empty<Bytes>>(TokioIo::new(tls))
+    let (sender, conn) = hyper::client::conn::http1::handshake::<_, Empty<Bytes>>(TokioIo::new(tls))
         .await
         .unwrap();
     tokio::spawn(conn);
+    sender
+}
+
+/// A request on `sender`'s connection (a header named twice is sent twice): status, headers, body.
+async fn send_on(
+    sender: &mut Sender,
+    port: u16,
+    pq: &str,
+    headers: &[(&str, &str)],
+) -> (StatusCode, hyper::HeaderMap, String) {
+    send_method(sender, port, "GET", pq, headers).await
+}
+
+/// [`send_on`] with another method; `pq` is sent as the request-target exactly (absolute form or `*` too).
+async fn send_method(
+    sender: &mut Sender,
+    port: u16,
+    method: &str,
+    pq: &str,
+    headers: &[(&str, &str)],
+) -> (StatusCode, hyper::HeaderMap, String) {
+    sender
+        .ready()
+        .await
+        .expect("the kept-alive connection is still open");
     let mut b = hyper::Request::builder()
+        .method(method)
         .uri(pq)
         .header("host", format!("localhost:{port}"));
     for (k, v) in headers {
@@ -2340,18 +2364,69 @@ async fn https_get(
     }
     let resp = sender.send_request(b.body(Empty::new()).unwrap()).await.unwrap();
     let st = resp.status();
+    let h = resp.headers().clone();
     let body = resp.into_body().collect().await.unwrap().to_bytes();
-    (st, String::from_utf8_lossy(&body).into_owned())
+    (st, h, String::from_utf8_lossy(&body).into_owned())
+}
+
+async fn https_req(
+    port: u16,
+    ca: &CertificateDer<'static>,
+    pq: &str,
+    headers: &[(&str, &str)],
+) -> (StatusCode, hyper::HeaderMap, String) {
+    send_on(&mut https_conn(port, ca).await, port, pq, headers).await
+}
+
+/// [`https_req`] with another method.
+async fn https_m(
+    port: u16,
+    ca: &CertificateDer<'static>,
+    method: &str,
+    pq: &str,
+    headers: &[(&str, &str)],
+) -> (StatusCode, hyper::HeaderMap, String) {
+    send_method(&mut https_conn(port, ca).await, port, method, pq, headers).await
+}
+
+async fn https_get(
+    port: u16,
+    ca: &CertificateDer<'static>,
+    pq: &str,
+    headers: &[(&str, &str)],
+) -> (StatusCode, String) {
+    let (s, _, b) = https_req(port, ca, pq, headers).await;
+    (s, b)
+}
+
+/// A request or response header names the session cookie, in any case.
+fn mentions_ep(v: &[u8]) -> bool {
+    v.to_ascii_lowercase().windows(7).any(|w| w == b"hsbx_ep")
 }
 
 /// The "guest" service (on the test host: the mock guest's `TcpConnect` dials 127.0.0.1): `/healthz` echoes what it
-/// was sent; `/ws` echoes WebSocket text frames for `Authorization: Bearer ws-secret` only.
+/// was sent; `/echo` (any method) also its port, the method and every `Cookie` and `Referer` header; `/` sets a guest
+/// cookie, `/redirect` is a `302` to `/app`, `/boom` is a `500`, `/evil` tries to set (and, with `Clear-Site-Data`,
+/// wipe) the proxy's cookie beside `guest=ok`, anything else is `404`; `/ws` echoes
+/// WebSocket text frames for `Authorization: Bearer ws-secret` only, refuses (`418`) an upgrade that carries the
+/// proxy's cookie, and its `101` tries to set (and, with `Clear-Site-Data`, wipe) the proxy's cookie beside
+/// `ws_guest=1`.
 async fn guest_service() -> u16 {
     use axum::extract::ws::{Message as Ws, WebSocketUpgrade};
-    use axum::http::HeaderMap;
+    use axum::http::header::{LOCATION, SET_COOKIE};
+    use axum::http::{HeaderMap, HeaderValue};
     use axum::response::IntoResponse;
-    use axum::routing::get;
+    use axum::routing::{any, get};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
     let hdr = |h: &HeaderMap, k: &str| h.get(k).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let set_cookies = |vals: &[&'static str]| {
+        let mut b = axum::http::Response::builder();
+        for v in vals {
+            b = b.header(SET_COOKIE, *v);
+        }
+        b.body(axum::body::Body::from("ok")).unwrap()
+    };
     let app = axum::Router::new()
         .route(
             "/healthz",
@@ -2362,33 +2437,84 @@ async fn guest_service() -> u16 {
             }),
         )
         .route(
+            "/echo",
+            any(move |req: axum::extract::Request| async move {
+                let all = |k: &str| -> Vec<String> {
+                    req.headers()
+                        .get_all(k)
+                        .iter()
+                        .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+                        .collect()
+                };
+                axum::Json(
+                    json!({"guest": port, "path": req.uri().path(), "query": req.uri().query(),
+                    "method": req.method().as_str(), "cookies": all("cookie"), "referers": all("referer")}),
+                )
+            }),
+        )
+        .route(
+            "/",
+            get(move || async move { set_cookies(&["guest_sid=abc; Path=/"]) }),
+        )
+        .route(
+            "/redirect",
+            get(|| async { (StatusCode::FOUND, [(LOCATION, "/app")]) }),
+        )
+        .route("/app", get(|| async { "app" }))
+        .route(
+            "/boom",
+            get(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "boom") }),
+        )
+        .route(
+            "/evil",
+            get(move || async move {
+                let mut r = set_cookies(&[
+                    "__Host-hsbx_ep=evil; Path=/",
+                    "guest=ok",
+                    "__host-hsbx_ep=evil; Path=/; Secure",
+                    "=__Host-hsbx_ep=evil; Path=/; Max-Age=999999",
+                ]);
+                r.headers_mut()
+                    .insert("clear-site-data", HeaderValue::from_static("\"*\""));
+                r
+            }),
+        )
+        .route(
             "/ws",
             get(move |ws: WebSocketUpgrade, h: HeaderMap| async move {
                 if hdr(&h, "authorization").as_deref() != Some("Bearer ws-secret") {
                     return StatusCode::UNAUTHORIZED.into_response();
                 }
-                ws.on_upgrade(|mut sock| async move {
-                    while let Some(Ok(m)) = sock.recv().await {
-                        match m {
-                            Ws::Text(t) => {
-                                if sock
-                                    .send(Ws::Text(format!("echo:{}", t.as_str()).into()))
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
+                if h.get_all("cookie").iter().any(|v| mentions_ep(v.as_bytes())) {
+                    return StatusCode::IM_A_TEAPOT.into_response();
+                }
+                let mut r = ws
+                    .on_upgrade(|mut sock| async move {
+                        while let Some(Ok(m)) = sock.recv().await {
+                            match m {
+                                Ws::Text(t) => {
+                                    if sock
+                                        .send(Ws::Text(format!("echo:{}", t.as_str()).into()))
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
                                 }
+                                Ws::Close(_) => break,
+                                _ => {}
                             }
-                            Ws::Close(_) => break,
-                            _ => {}
                         }
-                    }
-                })
-                .into_response()
+                    })
+                    .into_response();
+                for v in ["__Host-hsbx_ep=evil; Path=/", "ws_guest=1"] {
+                    r.headers_mut().append(SET_COOKIE, HeaderValue::from_static(v));
+                }
+                r.headers_mut()
+                    .insert("clear-site-data", HeaderValue::from_static("\"cookies\""));
+                r
             }),
         );
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = l.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
     port
 }
@@ -2410,16 +2536,110 @@ fn token_of(url: &str) -> String {
 type Wss = tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>;
 
 async fn wss(port: u16, ca: &CertificateDer<'static>, pq: &str) -> Result<Wss, String> {
+    wss_with(port, ca, pq, &[]).await.map(|(ws, _, _)| ws)
+}
+
+/// A WebSocket with `Authorization: Bearer ws-secret` and `extra` headers; also the `101`'s `Set-Cookie` values and
+/// its `Clear-Site-Data` (if any).
+async fn wss_with(
+    port: u16,
+    ca: &CertificateDer<'static>,
+    pq: &str,
+    extra: &[(&'static str, &str)],
+) -> Result<(Wss, Vec<String>, Option<String>), String> {
     let tls = tls_to(port, ca).await;
     let mut req = format!("wss://localhost:{port}{pq}")
         .into_client_request()
         .unwrap();
     req.headers_mut()
         .insert("authorization", "Bearer ws-secret".parse().unwrap());
+    for (k, v) in extra {
+        req.headers_mut().append(*k, v.parse().unwrap());
+    }
     tokio_tungstenite::client_async(req, tls)
         .await
-        .map(|(ws, _)| ws)
+        .map(|(ws, resp)| {
+            let sc = resp
+                .headers()
+                .get_all("set-cookie")
+                .iter()
+                .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+                .collect();
+            let csd = resp
+                .headers()
+                .get("clear-site-data")
+                .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
+            (ws, sc, csd)
+        })
         .map_err(|e| e.to_string())
+}
+
+/// Every `Set-Cookie` of a response, in order.
+fn set_cookies(h: &hyper::HeaderMap) -> Vec<String> {
+    h.get_all("set-cookie")
+        .iter()
+        .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+        .collect()
+}
+
+/// The session cookie a response hands out: there is exactly one, last, in exactly the proxy's format.
+fn session_of(h: &hyper::HeaderMap) -> String {
+    let sc = set_cookies(h);
+    let ours: Vec<&String> = sc.iter().filter(|v| mentions_ep(v.as_bytes())).collect();
+    assert_eq!(ours.len(), 1, "{sc:?}");
+    assert_eq!(sc.last(), Some(ours[0]), "appended after the guest's own: {sc:?}");
+    let k = ours[0]
+        .strip_prefix("__Host-hsbx_ep=")
+        .and_then(|r| r.strip_suffix("; Path=/; HttpOnly; Secure; SameSite=Lax"))
+        .unwrap_or_else(|| panic!("{sc:?}"));
+    assert!(k.len() == 64 && k.bytes().all(|c| c.is_ascii_hexdigit()), "{k}");
+    k.to_string()
+}
+
+fn ep_cookie(k: &str) -> String {
+    format!("__Host-hsbx_ep={k}")
+}
+
+/// What `/echo` saw: the guest's port and its `Cookie` headers.
+fn echoed(b: &str) -> (u64, Vec<String>) {
+    let v: Value = serde_json::from_str(b).unwrap_or_else(|_| panic!("{b}"));
+    let cookies = v["cookies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap().to_string())
+        .collect();
+    (v["guest"].as_u64().unwrap(), cookies)
+}
+
+/// The `Referer` headers `/echo` saw, and its method.
+fn echoed_referers(b: &str) -> Vec<String> {
+    let v: Value = serde_json::from_str(b).unwrap_or_else(|_| panic!("{b}"));
+    v["referers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap().to_string())
+        .collect()
+}
+
+fn echoed_method(b: &str) -> String {
+    let v: Value = serde_json::from_str(b).unwrap_or_else(|_| panic!("{b}"));
+    v["method"].as_str().unwrap().to_string()
+}
+
+/// Every proxied request or WebSocket of a revoked sandbox ends within 3 s.
+async fn assert_cut(ws: &mut Wss) {
+    let cut = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match ws.next().await {
+                Some(Ok(M::Text(_))) | Some(Ok(M::Ping(_))) | Some(Ok(M::Pong(_))) => continue,
+                _ => return,
+            }
+        }
+    })
+    .await;
+    assert!(cut.is_ok(), "the WebSocket outlived its sandbox");
 }
 
 async fn echo(ws: &mut Wss, text: &str) -> String {
@@ -2536,6 +2756,713 @@ async fn private_endpoints_need_their_token_strip_only_it_and_carry_websockets()
     .await;
     assert!(cut.is_ok(), "the WebSocket outlived its sandbox");
     assert_eq!(e.mgr.endpoints.counts(), (0, 0));
+}
+
+/// Session cookie: a valid `?_token=` hands out `__Host-hsbx_ep` (after the guest's own cookies, on a
+/// `2xx`, `3xx` or guest `4xx`) and relative requests carrying only that cookie reach the guest without it; a `101`
+/// and the proxy's own `403`/`502` never set it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_private_token_hands_out_a_session_cookie_for_relative_requests() {
+    let Ep { e, ca, port, .. } = ep_env();
+    let svc = guest_service().await;
+    let id = create_running(&e).await;
+    let (s, v) = endpoint(&e, &id, svc, false).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let url = v["url"].as_str().unwrap().to_string();
+    let tok = token_of(&url);
+    // Token to cookie: the guest's `Set-Cookie` and the proxy's, both.
+    let (s, h, b) = https_req(port, &ca.der, &format!("/?_token={tok}"), &[]).await;
+    assert_eq!((s, b.as_str()), (StatusCode::OK, "ok"));
+    let ck = session_of(&h);
+    assert_eq!(set_cookies(&h)[0], "guest_sid=abc; Path=/");
+    assert_eq!(set_cookies(&h).len(), 2);
+    assert_ne!(ck, tok, "the cookie is not the URL key");
+    // Idempotent: the same URL and the same cookie again, however often the key is used.
+    let (_, again) = endpoint(&e, &id, svc, false).await;
+    assert_eq!(again["url"].as_str(), Some(url.as_str()));
+    let (_, h, _) = https_req(port, &ca.der, &format!("/echo?_token={tok}"), &[]).await;
+    assert_eq!(session_of(&h), ck);
+    assert_eq!(e.mgr.endpoints.counts(), (1, 0));
+    // A relative subresource with the cookie alone: no `Set-Cookie` again, and the guest never sees it.
+    let (s, h, b) = https_req(port, &ca.der, "/echo?x=1", &[("cookie", &ep_cookie(&ck))]).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(set_cookies(&h).is_empty(), "{h:?}");
+    assert_eq!(echoed(&b), (u64::from(svc), vec![]));
+    assert_eq!(serde_json::from_str::<Value>(&b).unwrap()["query"], "x=1");
+    // The guest's own cookies around it pass, the proxy's does not.
+    let jar = format!("session=guest1; {}; theme=dark", ep_cookie(&ck));
+    let (s, _, b) = https_req(port, &ca.der, "/echo", &[("cookie", &jar)]).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(echoed(&b).1, ["session=guest1; theme=dark"]);
+    // Without key or cookie: 403, empty, no cookie.
+    let (s, h, b) = https_req(port, &ca.der, "/echo", &[("cookie", "session=guest1")]).await;
+    assert_eq!(
+        (s, b.as_str(), set_cookies(&h).len()),
+        (StatusCode::FORBIDDEN, "", 0)
+    );
+    // A redirect sets it, and the redirect is followed with the cookie.
+    let (s, h, _) = https_req(port, &ca.der, &format!("/redirect?_token={tok}"), &[]).await;
+    assert_eq!(s, StatusCode::FOUND);
+    assert_eq!(h.get("location").unwrap(), "/app");
+    let jar = ep_cookie(&session_of(&h));
+    let (s, _, b) = https_req(port, &ca.der, "/app", &[("cookie", &jar)]).await;
+    assert_eq!((s, b.as_str()), (StatusCode::OK, "app"));
+    // A guest 404 sets it too, and a guest 500.
+    let (s, h, _) = https_req(port, &ca.der, &format!("/missing?_token={tok}"), &[]).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_eq!(session_of(&h), ck);
+    let (s, h, b) = https_req(port, &ca.der, &format!("/boom?_token={tok}"), &[]).await;
+    assert_eq!((s, b.as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "boom"));
+    assert_eq!(session_of(&h), ck);
+    // A `101` never sets it (and the guest's attempt and its `Clear-Site-Data` are stripped); the guest's own `101`
+    // cookie passes.
+    let (mut ws, sc, csd) = wss_with(port, &ca.der, &format!("/ws?_token={tok}"), &[])
+        .await
+        .unwrap();
+    assert_eq!((sc, csd), (vec!["ws_guest=1".to_string()], None));
+    assert_eq!(echo(&mut ws, "up").await, "echo:up");
+    // The proxy's own 403 and 502 never set it.
+    let (s, h, _) = https_req(port, &ca.der, &format!("/?_token={}", "0".repeat(64)), &[]).await;
+    assert_eq!((s, set_cookies(&h).len()), (StatusCode::FORBIDDEN, 0));
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead = free.local_addr().unwrap().port();
+    drop(free);
+    let (_, v) = endpoint(&e, &id, dead, false).await;
+    let dead_tok = token_of(v["url"].as_str().unwrap());
+    let (s, h, _) = https_req(port, &ca.der, &format!("/?_token={dead_tok}"), &[]).await;
+    assert_eq!((s, set_cookies(&h).len()), (StatusCode::BAD_GATEWAY, 0));
+    // Destroy forgets both keys at once (the WebSocket is alive right before it).
+    assert_eq!(echo(&mut ws, "still").await, "echo:still");
+    call(&e.app, "DELETE", &format!("/v1/sandboxes/{id}"), None).await;
+    assert_cut(&mut ws).await;
+    for (pq, hdr) in [
+        ("/echo".to_string(), ep_cookie(&ck)),
+        (format!("/echo?_token={tok}"), String::new()),
+    ] {
+        let (s, h, b) = https_req(port, &ca.der, &pq, &[("cookie", &hdr)]).await;
+        assert_eq!(
+            (s, b.as_str(), set_cookies(&h).len()),
+            (StatusCode::FORBIDDEN, "", 0),
+            "{pq}"
+        );
+    }
+    assert_eq!(e.mgr.endpoints.counts(), (0, 0));
+}
+
+/// Session cookie: a URL key and a cookie key never stand in for each other; a `_token` parameter always
+/// wins and fails closed; a repeated cookie is refused; each cookie reaches its own endpoint, and `?_token=` switches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_cookies_are_domain_separated_fail_closed_and_switch_endpoints() {
+    let Ep { e, ca, port, .. } = ep_env();
+    let (svc_a, svc_b) = (guest_service().await, guest_service().await);
+    let id = create_running(&e).await;
+    let mut keys = vec![];
+    for svc in [svc_a, svc_b] {
+        let (_, v) = endpoint(&e, &id, svc, false).await;
+        let tok = token_of(v["url"].as_str().unwrap());
+        let (s, h, _) = https_req(port, &ca.der, &format!("/echo?_token={tok}"), &[]).await;
+        assert_eq!(s, StatusCode::OK);
+        keys.push((tok, session_of(&h)));
+    }
+    let [(tok_a, ck_a), (tok_b, ck_b)] = [keys[0].clone(), keys[1].clone()];
+    assert!(tok_a != tok_b && ck_a != ck_b && ck_a != tok_b && ck_b != tok_a);
+    let a = ep_cookie(&ck_a);
+    let forbidden: Vec<(String, Vec<(&str, String)>)> = vec![
+        // A URL key as a cookie, a cookie key as a URL key.
+        ("/echo".into(), vec![("cookie", ep_cookie(&tok_a))]),
+        (format!("/echo?_token={ck_a}"), vec![]),
+        // A valid cookie never rescues an empty, bare or unknown `_token`.
+        ("/echo?_token=".into(), vec![("cookie", a.clone())]),
+        ("/echo?_token".into(), vec![("cookie", a.clone())]),
+        (
+            format!("/echo?_token=&_token={tok_a}"),
+            vec![("cookie", a.clone())],
+        ),
+        (
+            format!("/echo?_token={}", "f".repeat(64)),
+            vec![("cookie", a.clone())],
+        ),
+        // Twice, in one header or in two, even with the same value.
+        ("/echo".into(), vec![("cookie", format!("{a}; {a}"))]),
+        (
+            "/echo".into(),
+            vec![("cookie", a.clone()), ("cookie", format!("g=1; {a}"))],
+        ),
+        // Not exactly the session cookie.
+        ("/echo".into(), vec![("cookie", format!("__host-hsbx_ep={ck_a}"))]),
+        ("/echo".into(), vec![("cookie", "__Host-hsbx_ep=".into())]),
+        ("/echo".into(), vec![("cookie", "__Host-hsbx_ep".into())]),
+    ];
+    for (pq, hdrs) in &forbidden {
+        let hdrs: Vec<(&str, &str)> = hdrs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let (s, h, b) = https_req(port, &ca.der, pq, &hdrs).await;
+        assert_eq!(
+            (s, b.as_str(), set_cookies(&h).len()),
+            (StatusCode::FORBIDDEN, "", 0),
+            "{pq} {hdrs:?}"
+        );
+    }
+    // Each cookie reaches its own endpoint only.
+    for (ck, svc) in [(&ck_a, svc_a), (&ck_b, svc_b)] {
+        let (s, _, b) = https_req(port, &ca.der, "/echo", &[("cookie", &ep_cookie(ck))]).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(echoed(&b), (u64::from(svc), vec![]));
+    }
+    // `?_token=<B>` with A's cookie: B answers, the guest never sees A's cookie, and B's cookie is handed out.
+    let (s, h, b) = https_req(
+        port,
+        &ca.der,
+        &format!("/echo?_token={tok_b}"),
+        &[("cookie", &format!("g=1; {a}"))],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(echoed(&b), (u64::from(svc_b), vec!["g=1".to_string()]));
+    assert_eq!(session_of(&h), ck_b);
+    // A valid `?_token=` beside a repeated, empty, bare or wrong-case cookie: served, every such cookie stripped,
+    // and a fresh cookie handed out.
+    let b_ck = ep_cookie(&ck_b);
+    for jar in [
+        vec![format!("g=1; {a}; {b_ck}")],
+        vec![format!("{a}; g=1"), a.clone()],
+        vec![format!("{a}; g=1"), "__Host-hsbx_ep".to_string()],
+        vec!["__Host-hsbx_ep=; g=1".to_string()],
+        vec![format!("__host-hsbx_ep={ck_a}; g=1")],
+    ] {
+        let hdrs: Vec<(&str, &str)> = jar.iter().map(|v| ("cookie", v.as_str())).collect();
+        let (s, h, b) = https_req(port, &ca.der, &format!("/echo?_token={tok_b}"), &hdrs).await;
+        assert_eq!(s, StatusCode::OK, "{jar:?}");
+        assert_eq!(echoed(&b), (u64::from(svc_b), vec!["g=1".to_string()]), "{jar:?}");
+        assert_eq!(session_of(&h), ck_b, "{jar:?}");
+    }
+}
+
+/// Session cookie: each sandbox's cookie is its own: revoking one sandbox leaves another's cookie
+/// working.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_cookie_survives_another_sandboxs_revoke() {
+    let Ep { e, ca, port, .. } = ep_env();
+    let svc = guest_service().await;
+    let (id_a, id_b) = (create_running(&e).await, create_running(&e).await);
+    let mut cks = vec![];
+    for id in [&id_a, &id_b] {
+        let (s, v) = endpoint(&e, id, svc, false).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let tok = token_of(v["url"].as_str().unwrap());
+        let (s, h, _) = https_req(port, &ca.der, &format!("/echo?_token={tok}"), &[]).await;
+        assert_eq!(s, StatusCode::OK);
+        cks.push(ep_cookie(&session_of(&h)));
+    }
+    assert_ne!(cks[0], cks[1]);
+    assert_eq!(e.mgr.endpoints.counts(), (2, 0));
+    let (s, _) = call(&e.app, "POST", &format!("/v1/sandboxes/{id_a}/kill"), None).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, h, b) = https_req(port, &ca.der, "/echo", &[("cookie", &cks[0])]).await;
+    assert_eq!(
+        (s, b.as_str(), set_cookies(&h).len()),
+        (StatusCode::FORBIDDEN, "", 0)
+    );
+    let (s, _, b) = https_req(port, &ca.der, "/echo", &[("cookie", &cks[1])]).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(echoed(&b), (u64::from(svc), vec![]));
+    assert_eq!(e.mgr.endpoints.counts(), (1, 0));
+    call(&e.app, "DELETE", &format!("/v1/sandboxes/{id_b}"), None).await;
+    let (s, _, _) = https_req(port, &ca.der, "/echo", &[("cookie", &cks[1])]).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+}
+
+/// Session cookie: per-request authentication on a kept-alive connection, and a WebSocket authenticated by the
+/// cookie alone (which the guest never sees), both cut the moment the sandbox stops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_cookie_dies_with_its_sandbox_on_kept_alive_connections_and_websockets() {
+    let Ep { e, ca, port, .. } = ep_env();
+    let svc = guest_service().await;
+    let id = create_running(&e).await;
+    let (_, v) = endpoint(&e, &id, svc, false).await;
+    let tok = token_of(v["url"].as_str().unwrap());
+    let mut conn = https_conn(port, &ca.der).await;
+    let (s, h, _) = send_on(&mut conn, port, &format!("/echo?_token={tok}"), &[]).await;
+    assert_eq!(s, StatusCode::OK);
+    let jar = ep_cookie(&session_of(&h));
+    let (s, h, b) = send_on(&mut conn, port, "/echo", &[("cookie", &jar)]).await;
+    assert_eq!((s, set_cookies(&h).len()), (StatusCode::OK, 0));
+    assert_eq!(echoed(&b).1, Vec::<String>::new());
+    // A WebSocket on the cookie alone; the guest refuses (418) any upgrade that still carries it.
+    let (mut ws, sc, csd) = wss_with(port, &ca.der, "/ws", &[("cookie", &format!("{jar}; guest=1"))])
+        .await
+        .unwrap();
+    assert_eq!((sc, csd), (vec!["ws_guest=1".to_string()], None));
+    assert_eq!(echo(&mut ws, "cookie").await, "echo:cookie");
+    assert_eq!(echo(&mut ws, &"y".repeat(100_000)).await.len(), 100_005);
+    // Without the cookie the same upgrade is 403.
+    let err = wss_with(port, &ca.der, "/ws", &[("cookie", "guest=1")])
+        .await
+        .unwrap_err();
+    assert!(err.contains("403"), "{err}");
+    assert_eq!(echo(&mut ws, "alive").await, "echo:alive");
+    let (s, _) = call(&e.app, "POST", &format!("/v1/sandboxes/{id}/kill"), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_cut(&mut ws).await;
+    // The same kept-alive connection, the next request: 403.
+    let (s, h, b) = send_on(&mut conn, port, "/echo", &[("cookie", &jar)]).await;
+    assert_eq!(
+        (s, b.as_str(), set_cookies(&h).len()),
+        (StatusCode::FORBIDDEN, "", 0)
+    );
+    let err = wss_with(port, &ca.der, "/ws", &[("cookie", &jar)])
+        .await
+        .unwrap_err();
+    assert!(err.contains("403"), "{err}");
+    assert_eq!(e.mgr.endpoints.counts(), (0, 0));
+}
+
+/// Session cookie: on the private listener and on a public one alike, a guest never receives the proxy's cookie
+/// (any case) and never sets it, while its own cookies pass both ways.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn neither_listener_lets_a_guest_read_or_set_the_session_cookie() {
+    let Ep { e, ca, port, .. } = ep_env();
+    let svc = guest_service().await;
+    let v = call(
+        &e.app,
+        "POST",
+        "/v1/sandboxes",
+        Some(json!({"image": "smoke-docker", "thread": "t", "vcpu": 1, "mem_mib": 512, "disk_gib": 4, "inbound": "open"})),
+    )
+    .await
+    .1;
+    let open = v["id"].as_str().unwrap().to_string();
+    wait_state(&e, &open, "running").await;
+    let (_, v) = endpoint(&e, &open, svc, true).await;
+    let pub_port: u16 = v["url"]
+        .as_str()
+        .unwrap()
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let (_, v) = endpoint(&e, &open, svc, false).await;
+    let tok = token_of(v["url"].as_str().unwrap());
+    let (_, h, _) = https_req(port, &ca.der, &format!("/echo?_token={tok}"), &[]).await;
+    let ck = session_of(&h);
+    // Public: whatever `__Host-hsbx_ep` a browser sends (the private one's included) never reaches the guest.
+    for jar in [
+        format!("{}; guest=1", ep_cookie(&ck)),
+        "__host-hsbx_ep=x; guest=1".to_string(),
+        format!("guest=1; {}", ep_cookie("anything")),
+    ] {
+        let (s, h, b) = https_req(pub_port, &ca.der, "/echo", &[("cookie", &jar)]).await;
+        assert_eq!((s, set_cookies(&h).len()), (StatusCode::OK, 0), "{jar}");
+        assert_eq!(echoed(&b).1, ["guest=1"], "{jar}");
+    }
+    let (_, _, b) = https_req(pub_port, &ca.der, "/echo", &[("cookie", &ep_cookie(&ck))]).await;
+    assert_eq!(
+        echoed(&b).1,
+        Vec::<String>::new(),
+        "an emptied Cookie header is not forwarded"
+    );
+    // Public: a guest's `Set-Cookie` for it (any case, nameless too) and its `Clear-Site-Data` are dropped, its own
+    // cookie passes; also on a `101`.
+    let (s, h, _) = https_req(pub_port, &ca.der, "/evil", &[]).await;
+    assert_eq!(
+        (s, set_cookies(&h)),
+        (StatusCode::OK, vec!["guest=ok".to_string()])
+    );
+    assert!(h.get("clear-site-data").is_none(), "{h:?}");
+    let (mut ws, sc, csd) = wss_with(
+        pub_port,
+        &ca.der,
+        "/ws",
+        &[("cookie", &format!("{}; g=1", ep_cookie(&ck)))],
+    )
+    .await
+    .unwrap();
+    assert_eq!((sc, csd), (vec!["ws_guest=1".to_string()], None));
+    assert_eq!(echo(&mut ws, "pub").await, "echo:pub");
+    // Private: the same both ways; a `?_token=` response carries the guest's `guest=ok` and the proxy's real cookie.
+    let (s, _, b) = https_req(
+        port,
+        &ca.der,
+        "/echo",
+        &[("cookie", &format!("{}; guest=1", ep_cookie(&ck)))],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(echoed(&b).1, ["guest=1"]);
+    let (s, h, _) = https_req(port, &ca.der, &format!("/evil?_token={tok}"), &[]).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(session_of(&h), ck);
+    assert_eq!(set_cookies(&h).len(), 2);
+    assert_eq!(set_cookies(&h)[0], "guest=ok");
+    assert!(h.get("clear-site-data").is_none(), "{h:?}");
+    let (s, h, _) = https_req(port, &ca.der, "/evil", &[("cookie", &ep_cookie(&ck))]).await;
+    assert_eq!(
+        (s, set_cookies(&h)),
+        (StatusCode::OK, vec!["guest=ok".to_string()])
+    );
+    assert!(h.get("clear-site-data").is_none(), "{h:?}");
+    // The guest's attempt changed nothing: the real cookie still works, `evil` never does.
+    let (s, _, _) = https_req(port, &ca.der, "/echo", &[("cookie", &ep_cookie(&ck))]).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _, _) = https_req(port, &ca.der, "/echo", &[("cookie", &ep_cookie("evil"))]).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!(echo(&mut ws, "pub2").await, "echo:pub2");
+    call(&e.app, "DELETE", &format!("/v1/sandboxes/{open}"), None).await;
+    assert_cut(&mut ws).await;
+}
+
+/// Session cookie: a cookie-authenticated request (HTTP or WebSocket) must come from the endpoint's own origin
+/// (or carry `Origin: null` with `Sec-Fetch-Site: same-origin`, as under `Referrer-Policy: no-referrer`) or be a
+/// top-level document navigation, so a page on another port of the host (a public endpoint's guest) cannot use the
+/// cookie; non-browser clients (no `Origin`, no `Sec-Fetch-Site`) and `?_token=` requests are unchanged. A
+/// `Service-Worker` request is refused on the private listener, with a key or a cookie.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cookie_requests_are_same_origin_only_and_service_workers_are_refused() {
+    let Ep { e, ca, port, .. } = ep_env();
+    let svc = guest_service().await;
+    let id = create_running(&e).await;
+    let (_, v) = endpoint(&e, &id, svc, false).await;
+    let tok = token_of(v["url"].as_str().unwrap());
+    let (s, h, _) = https_req(port, &ca.der, &format!("/echo?_token={tok}"), &[]).await;
+    assert_eq!(s, StatusCode::OK);
+    let jar = ep_cookie(&session_of(&h));
+    let own = format!("https://localhost:{port}");
+    let own_upper = format!("https://LOCALHOST:{port}");
+    let foreign = "https://localhost:18443";
+    let c = ("cookie", jar.as_str());
+    let nav = [("sec-fetch-mode", "navigate"), ("sec-fetch-dest", "document")];
+    let refused: Vec<(&str, Vec<(&str, &str)>)> = vec![
+        ("GET", vec![c, ("origin", foreign)]),
+        ("POST", vec![c, ("origin", foreign)]),
+        ("GET", vec![c, ("origin", "null")]),
+        ("GET", vec![c, ("origin", "https://evil.example")]),
+        ("GET", vec![c, ("origin", "http://localhost")]),
+        ("GET", vec![c, ("origin", &own), ("origin", &own)]),
+        (
+            "GET",
+            vec![
+                c,
+                ("sec-fetch-site", "same-site"),
+                ("sec-fetch-mode", "cors"),
+                ("sec-fetch-dest", "empty"),
+            ],
+        ),
+        (
+            "GET",
+            vec![
+                c,
+                ("sec-fetch-site", "same-site"),
+                ("sec-fetch-mode", "no-cors"),
+                ("sec-fetch-dest", "image"),
+            ],
+        ),
+        (
+            "GET",
+            vec![
+                c,
+                ("sec-fetch-site", "same-site"),
+                nav[0],
+                ("sec-fetch-dest", "iframe"),
+            ],
+        ),
+        ("POST", vec![c, ("sec-fetch-site", "cross-site"), nav[0], nav[1]]),
+        (
+            "GET",
+            vec![
+                c,
+                ("sec-fetch-site", "same-origin"),
+                ("sec-fetch-site", "same-origin"),
+            ],
+        ),
+        ("GET", vec![c, ("sec-fetch-site", "bogus")]),
+        // `Origin: null` only ever passes with exactly one `Sec-Fetch-Site: same-origin`.
+        ("POST", vec![c, ("origin", "null")]),
+        (
+            "POST",
+            vec![c, ("origin", "null"), ("sec-fetch-site", "same-site")],
+        ),
+        (
+            "GET",
+            vec![
+                c,
+                ("origin", "null"),
+                ("sec-fetch-site", "same-site"),
+                nav[0],
+                nav[1],
+            ],
+        ),
+        (
+            "POST",
+            vec![c, ("origin", "null"), ("sec-fetch-site", "cross-site")],
+        ),
+        (
+            "GET",
+            vec![
+                c,
+                ("origin", "null"),
+                ("sec-fetch-site", "cross-site"),
+                nav[0],
+                nav[1],
+            ],
+        ),
+        ("POST", vec![c, ("origin", "null"), ("sec-fetch-site", "none")]),
+        (
+            "POST",
+            vec![
+                c,
+                ("origin", "null"),
+                ("origin", "null"),
+                ("sec-fetch-site", "same-origin"),
+            ],
+        ),
+        // A navigation from a foreign origin is still a foreign origin.
+        (
+            "GET",
+            vec![
+                c,
+                ("origin", foreign),
+                ("sec-fetch-site", "same-site"),
+                nav[0],
+                nav[1],
+            ],
+        ),
+    ];
+    for (m, hdrs) in &refused {
+        let (s, h, b) = https_m(port, &ca.der, m, "/echo", hdrs).await;
+        assert_eq!(
+            (s, b.as_str(), set_cookies(&h).len()),
+            (StatusCode::FORBIDDEN, "", 0),
+            "{m} {hdrs:?}"
+        );
+    }
+    let allowed: Vec<(&str, Vec<(&str, &str)>)> = vec![
+        ("GET", vec![c]),
+        ("POST", vec![c]),
+        ("GET", vec![c, ("sec-fetch-site", "cross-site"), nav[0], nav[1]]),
+        ("GET", vec![c, ("sec-fetch-site", "same-site"), nav[0], nav[1]]),
+        ("HEAD", vec![c, ("sec-fetch-site", "cross-site"), nav[0], nav[1]]),
+        ("GET", vec![c, ("sec-fetch-site", "none"), nav[0], nav[1]]),
+        (
+            "GET",
+            vec![
+                c,
+                ("origin", &own),
+                ("sec-fetch-site", "same-origin"),
+                ("sec-fetch-mode", "cors"),
+            ],
+        ),
+        (
+            "POST",
+            vec![c, ("origin", &own), ("sec-fetch-site", "same-origin")],
+        ),
+        ("POST", vec![c, ("origin", &own_upper)]),
+        // A same-origin `POST` under `Referrer-Policy: no-referrer` sends `Origin: null`.
+        (
+            "POST",
+            vec![c, ("origin", "null"), ("sec-fetch-site", "same-origin")],
+        ),
+    ];
+    for (m, hdrs) in &allowed {
+        let (s, h, b) = https_m(port, &ca.der, m, "/echo", hdrs).await;
+        assert_eq!((s, set_cookies(&h).len()), (StatusCode::OK, 0), "{m} {hdrs:?}");
+        if *m != "HEAD" {
+            assert_eq!(echoed_method(&b), *m);
+            assert_eq!(echoed(&b), (u64::from(svc), vec![]), "{m} {hdrs:?}");
+        }
+    }
+    // WebSockets: a browser always sends `Origin`; only the endpoint's own one upgrades on the cookie.
+    for extra in [
+        vec![("origin", foreign)],
+        vec![("origin", "null")],
+        vec![("origin", own.as_str()), ("origin", own.as_str())],
+        vec![
+            ("sec-fetch-site", "same-site"),
+            ("sec-fetch-mode", "websocket"),
+            ("sec-fetch-dest", "websocket"),
+        ],
+    ] {
+        let mut hdrs = vec![("cookie", jar.as_str())];
+        hdrs.extend(extra.iter().copied());
+        let err = wss_with(port, &ca.der, "/ws", &hdrs).await.unwrap_err();
+        assert!(err.contains("403"), "{extra:?}: {err}");
+    }
+    let (mut ws, _, _) = wss_with(
+        port,
+        &ca.der,
+        "/ws",
+        &[
+            ("cookie", &jar),
+            ("origin", &own),
+            ("sec-fetch-site", "same-origin"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(echo(&mut ws, "own").await, "echo:own");
+    // `?_token=` is not origin-checked: a foreign page's request with the key still works (and gets the cookie).
+    let (s, h, _) = https_req(
+        port,
+        &ca.der,
+        &format!("/echo?_token={tok}"),
+        &[
+            ("origin", foreign),
+            ("sec-fetch-site", "cross-site"),
+            ("sec-fetch-mode", "cors"),
+        ],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(format!("__Host-hsbx_ep={}", session_of(&h)), jar);
+    let (mut ws2, _, _) = wss_with(
+        port,
+        &ca.der,
+        &format!("/ws?_token={tok}"),
+        &[("origin", foreign)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(echo(&mut ws2, "tok").await, "echo:tok");
+    // `Service-Worker`: refused with a key or a cookie, before anything reaches the guest; no cookie handed out.
+    for (pq, hdrs) in [
+        (format!("/sw.js?_token={tok}"), vec![("service-worker", "script")]),
+        ("/sw.js".to_string(), vec![("service-worker", "script"), c]),
+        (
+            "/sw.js".to_string(),
+            vec![("service-worker", "script"), c, ("origin", own.as_str())],
+        ),
+    ] {
+        let (s, h, b) = https_req(port, &ca.der, &pq, &hdrs).await;
+        assert_eq!(
+            (s, b.as_str(), set_cookies(&h).len()),
+            (StatusCode::FORBIDDEN, "", 0),
+            "{pq} {hdrs:?}"
+        );
+    }
+    assert_eq!(echo(&mut ws, "alive").await, "echo:alive");
+    call(&e.app, "DELETE", &format!("/v1/sandboxes/{id}"), None).await;
+    assert_cut(&mut ws).await;
+    assert_cut(&mut ws2).await;
+}
+
+/// Session cookie: on both listeners a guest's `Referer` never carries a URL key (the rest of it is kept, an
+/// unrelated one passes unchanged); public listeners stay unchecked for `Origin` / `Sec-Fetch-Site`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn neither_listener_forwards_a_url_key_in_a_referer() {
+    let Ep { e, ca, port, .. } = ep_env();
+    let svc = guest_service().await;
+    let v = call(
+        &e.app,
+        "POST",
+        "/v1/sandboxes",
+        Some(json!({"image": "smoke-docker", "thread": "t", "vcpu": 1, "mem_mib": 512, "disk_gib": 4, "inbound": "open"})),
+    )
+    .await
+    .1;
+    let open = v["id"].as_str().unwrap().to_string();
+    wait_state(&e, &open, "running").await;
+    let (_, v) = endpoint(&e, &open, svc, true).await;
+    let pub_port: u16 = v["url"]
+        .as_str()
+        .unwrap()
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let (_, v) = endpoint(&e, &open, svc, false).await;
+    let tok = token_of(v["url"].as_str().unwrap());
+    let (_, h, _) = https_req(port, &ca.der, &format!("/echo?_token={tok}"), &[]).await;
+    let jar = ep_cookie(&session_of(&h));
+    let base = format!("https://localhost:{port}");
+    let cases = [
+        (format!("{base}/?_token={tok}"), format!("{base}/")),
+        (
+            format!("{base}/p?a=1&_token={tok}&b=2#h"),
+            format!("{base}/p?a=1&b=2#h"),
+        ),
+        (
+            "https://example.com/x?y=1".to_string(),
+            "https://example.com/x?y=1".to_string(),
+        ),
+    ];
+    let tok_pq = format!("/echo?_token={tok}");
+    for (from, to) in &cases {
+        for (p, pq, cookie) in [
+            (port, tok_pq.as_str(), ""),
+            (port, "/echo", jar.as_str()),
+            (pub_port, "/echo", ""),
+        ] {
+            let mut hdrs = vec![("referer", from.as_str())];
+            if !cookie.is_empty() {
+                hdrs.push(("cookie", cookie));
+            }
+            let (s, _, b) = https_req(p, &ca.der, pq, &hdrs).await;
+            assert_eq!(s, StatusCode::OK, "{p} {pq} {from}");
+            assert_eq!(echoed_referers(&b), vec![to.as_str()], "{p} {pq} {from}");
+            assert!(!b.contains(&tok), "{b}");
+        }
+    }
+    // A public listener has no key and no cookie: a foreign page's request is served as before.
+    let (s, _, _) = https_req(
+        pub_port,
+        &ca.der,
+        "/echo",
+        &[
+            ("origin", "https://evil.example"),
+            ("sec-fetch-site", "cross-site"),
+            ("sec-fetch-mode", "cors"),
+        ],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    call(&e.app, "DELETE", &format!("/v1/sandboxes/{open}"), None).await;
+}
+
+/// Session cookie: the private listener forwards origin-form request-targets only (with a key or a cookie alike);
+/// an absolute-form, `CONNECT host:port` or `*` target is `400`, and the proxy's own `400` never sets the session cookie.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_private_listener_refuses_targets_not_in_origin_form() {
+    let Ep { e, ca, port, .. } = ep_env();
+    let svc = guest_service().await;
+    let id = create_running(&e).await;
+    let (_, v) = endpoint(&e, &id, svc, false).await;
+    let tok = token_of(v["url"].as_str().unwrap());
+    let (s, h, _) = https_req(port, &ca.der, &format!("/echo?_token={tok}"), &[]).await;
+    assert_eq!(s, StatusCode::OK);
+    let jar = ep_cookie(&session_of(&h));
+    for (m, pq, hdrs) in [
+        (
+            "GET",
+            format!("https://localhost:{port}/echo?_token={tok}"),
+            vec![],
+        ),
+        (
+            "GET",
+            format!("https://localhost:{port}/echo"),
+            vec![("cookie", jar.as_str())],
+        ),
+        ("GET", format!("http://other.example/echo?_token={tok}"), vec![]),
+        ("OPTIONS", "*".to_string(), vec![("cookie", jar.as_str())]),
+        ("OPTIONS", "*".to_string(), vec![]),
+        (
+            "CONNECT",
+            format!("localhost:{port}"),
+            vec![("cookie", jar.as_str())],
+        ),
+        ("CONNECT", format!("localhost:{port}"), vec![]),
+        ("CONNECT", "other.example:443".to_string(), vec![]),
+    ] {
+        let (s, h, b) = https_m(port, &ca.der, m, &pq, &hdrs).await;
+        assert_eq!(
+            (s, b.as_str(), set_cookies(&h).len()),
+            (StatusCode::BAD_REQUEST, "", 0),
+            "{m} {pq}"
+        );
+    }
+    // Origin form still works, both ways.
+    let (s, _, _) = https_req(port, &ca.der, "/echo", &[("cookie", &jar)]).await;
+    assert_eq!(s, StatusCode::OK);
+    call(&e.app, "DELETE", &format!("/v1/sandboxes/{id}"), None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2708,8 +3635,12 @@ async fn a_sandbox_tunnel_budget_holds_open_websockets_and_refuses_one_more() {
     // cap + 1: refused with 503 (a WebSocket and a plain request alike), before any vsock connection is spent.
     let err = wss(port, &ca.der, &ws_pq).await.unwrap_err();
     assert!(err.contains("503"), "{err}");
-    let (s, b) = https_get(port, &ca.der, &format!("/healthz?_token={tok}"), &[]).await;
-    assert_eq!((s, b.as_str()), (StatusCode::SERVICE_UNAVAILABLE, ""));
+    let (s, h, b) = https_req(port, &ca.der, &format!("/healthz?_token={tok}"), &[]).await;
+    assert_eq!(
+        (s, b.as_str(), h.get_all("set-cookie").iter().count()),
+        (StatusCode::SERVICE_UNAVAILABLE, "", 0),
+        "the proxy's own 503 never sets the session cookie"
+    );
     // The open ones keep working.
     for (i, ws) in open.iter_mut().enumerate() {
         assert_eq!(echo(ws, &format!("still{i}")).await, format!("echo:still{i}"));

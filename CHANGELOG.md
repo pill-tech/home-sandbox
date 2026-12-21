@@ -1,5 +1,27 @@
 # Changelog
 
+## v1.0.1
+
+Private endpoint TLS proxy session cookie and browser-preview hardening.
+
+### Networking & Previews
+- Private endpoint TLS proxy (`:7443`): authenticating with `?_token=<key>` now sets a scoped session cookie
+  (`__Host-hsbx_ep=<key>; Path=/; Secure; HttpOnly; SameSite=Lax`) on the direct response, allowing multi-asset
+  browser previews, WebSockets, and `curl -c/-b` cookie jars to load subresources without repeating `?_token=` on
+  every request.
+- Proxy-cookie isolation: `__Host-hsbx_ep` is stripped from forwarded `Cookie` headers, guest `Set-Cookie` headers
+  targeting `__Host-hsbx_ep` are stripped, and guest `Clear-Site-Data` headers are stripped (including on `101`
+  WebSocket upgrades).
+- Same-origin CSRF & cross-site WebSocket hijacking (CSWSH) protection: cookie-authenticated requests enforce strict
+  `Origin` and `Sec-Fetch-*` checks (allowing `Origin: null` only with `Sec-Fetch-Site: same-origin` for same-origin
+  requests under `Referrer-Policy: no-referrer`; non-browser clients without browser fetch headers continue to pass).
+- Hardening: `_token` is scrubbed from forwarded `Referer` headers, `Service-Worker: script` requests on `:7443` are
+  rejected with `403`, and non-origin-form request targets (`CONNECT`, absolute-form, `OPTIONS *`) are rejected with
+  `400`.
+- **Upgrade note:** The new `Service-Worker: script` block prevents future guests from registering Service Workers on
+  the `:7443` preview origin, but does not retroactively remove one registered under `v1.0.0`. If you previously
+  previewed untrusted guests on `:7443`, clear browser site data for that origin once.
+
 ## v1.0.0
 
 First open-source release.
