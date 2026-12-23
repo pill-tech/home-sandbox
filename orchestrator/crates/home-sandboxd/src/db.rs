@@ -838,8 +838,24 @@ impl Db {
         Ok(n == 1)
     }
 
-    /// [`Self::release_with_alloc`] that also sets `needs_fsck` in the same statement (a persistent sandbox's stop:
-    /// a crash can never leave it `stopped` with a cut upper and no flag).
+    /// An `e2fsck` that could not repair a `stopped` row's upper: `needs_fsck` set, and with `failed` (an ephemeral
+    /// sandbox) the row made `failed` with that error in the same statement. `false` when it is no longer `stopped`.
+    pub fn fsck_failed(&self, id: &str, failed: Option<&str>) -> R<bool> {
+        let n = self
+            .conn
+            .execute(
+                "UPDATE sandboxes SET needs_fsck = 1,
+                 state = CASE WHEN ?2 IS NULL THEN state ELSE 'failed' END, error = COALESCE(?2, error),
+                 updated_at = CASE WHEN ?2 IS NULL THEN updated_at ELSE ?3 END
+                 WHERE id = ?1 AND state = 'stopped'",
+                params![id, failed, now()],
+            )
+            .map_err(e)?;
+        Ok(n == 1)
+    }
+
+    /// [`Self::release_with_alloc`] that also sets `needs_fsck` in the same statement (a sandbox's stop: a
+    /// crash can never leave it `stopped` with a cut upper and no flag).
     pub fn release_dormant(&self, id: &str, state: &str, alloc: Option<u64>, needs_fsck: bool) -> R<()> {
         self.conn
             .execute(

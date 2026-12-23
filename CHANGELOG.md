@@ -1,5 +1,28 @@
 # Changelog
 
+## v1.0.2
+
+Stopped sandboxes keep an intact disk.
+
+### Lifecycle
+- Clean guest shutdown: a graceful stop now ends every guest process (`SIGTERM`, then `SIGKILL`) and remounts the
+  writable disk read-only before the VM powers off. Writes in flight are no longer cut, which could corrupt the disk of
+  a sandbox that was stopped and resumed (SQLite `Error code 14` after a wake). Needs bases built with this release's
+  `sbx-guest-agent`.
+- Every new sandbox disk has an ext4 journal (16 MiB), ephemeral ones included.
+- `resume` checks the disk first when it needs it: after a stop that was not clean, when the guest kernel recorded ext4
+  errors, or when a disk without a journal was not cleanly unmounted (disks from earlier releases). An unprivileged
+  `e2fsck` repairs it. When it cannot, a persistent sandbox stays `stopped` with its disk kept (`409 upper_corrupt`); an
+  ephemeral one ends `failed` (`409 snapshot_expired`). When `e2fsck` could not do its job (killed for memory, not
+  started, first timeout), the answer is `503` and the next `resume` tries again. At most `SBX_MAX_CONCURRENT_FSCK` (4)
+  of these checks run at once.
+- A `resume` that is still checking its disk when the daemon is paused or shut down is refused (`503`, the sandbox stays
+  `stopped`) instead of booting a VM that the restart would destroy.
+- A client that disconnects during `resume` no longer interrupts it.
+
+### API
+- `GET /v1/health` adds `fsck_runs_total`, `fsck_repairs_total` and `fsck_failures_total`.
+
 ## v1.0.1
 
 Private endpoint TLS proxy session cookie and browser-preview hardening.

@@ -36,7 +36,12 @@
 //! and a dormant upper's allocation is measured once, when it goes dormant, and read from its row afterwards
 //! ([`Manager::upper_allocations`]), so admission, `/v1/health` and the watchdog no longer `lstat` every sleeping upper.
 //!
-//! OSS Phase 2: a `persistent` sandbox gets a journaled upper (`-J size=16`), no default TTL, and its base pinned as
+//! Uppers: every new one is journaled (`-J size=16`). A stop that was not clean sets `needs_fsck`, and a `resume` runs
+//! the unprivileged `e2fsck` first when that is set or the upper's superblock shows damage ([`Manager::check_upper`]).
+//! What it cannot repair is kept: `409 upper_corrupt` for a persistent sandbox (still `stopped`), `failed` and
+//! `409 snapshot_expired` for an ephemeral one.
+//!
+//! OSS Phase 2: a `persistent` sandbox gets no default TTL, and its base pinned as
 //! `.store/<sha256>.erofs` (under [`Manager::base_lock`]) so it boots on exactly that base whatever its alias does
 //! later. It is never reaped, evicted or expired, and `DELETE` needs `?force=true`. A kill, an unexpected VMM exit, a
 //! boot failure on resume or a graceful stop that timed out leaves it `stopped` with `needs_fsck` (never `failed`) once
@@ -559,6 +564,13 @@ struct Proc {
     exit_signal: Arc<std::sync::atomic::AtomicI32>,
 }
 
+/// What an upper is checked for ([`Manager::check_upper`]): a resume is also refused while the daemon is paused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FsckFor {
+    Resume,
+    Rebase,
+}
+
 /// Every VMM launch gets the next number, so an exit monitor acts on its own VMM only.
 static PROC_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -597,6 +609,14 @@ pub struct Manager {
     /// Phase 5g (Review 1 P2-1): this episode of an infeasible proactive pass (tier 2 above its high watermark even
     /// with every candidate evicted) was logged; cleared once tier 2 is back at or below high, or a pass is feasible.
     pub(crate) proactive_infeasible_logged: AtomicBool,
+    /// `e2fsck` runs on stopped uppers, for `/v1/health`.
+    pub fsck: Arc<storage::FsckCounters>,
+    /// At most `max_concurrent_fsck` of [`Self::fsck_upper`] at once. Closed when the daemon shuts down, so whoever still
+    /// waits is refused at once.
+    fsck_slots: Semaphore,
+    /// Sandboxes whose last `e2fsck` verdict was a timeout: the next one in a row is final ([`Self::fsck_upper`]).
+    /// In memory only: a restart allows one more retry.
+    fsck_timeouts: Mutex<HashSet<String>>,
     /// Tests: `evict_stopped` calls (attempts, whatever their outcome).
     #[cfg(test)]
     pub(crate) evict_attempts: AtomicU64,
@@ -606,6 +626,9 @@ pub struct Manager {
     /// Tests: a save holds this (read) between its capture and its fsck, so a test can keep one in flight.
     #[cfg(test)]
     pub(crate) save_gate: tokio::sync::RwLock<()>,
+    /// Tests: a resume holds this (read) for a moment between its base hash and its final admission.
+    #[cfg(test)]
+    pub(crate) resume_gate: tokio::sync::RwLock<()>,
     /// Tests: bytes an upper reports as allocated, instead of its `st_blocks` (a GiB-sized allocation without writing
     /// GiBs).
     #[cfg(test)]
@@ -641,6 +664,7 @@ impl Manager {
     ) -> Arc<Manager> {
         let cfg_syncs = cfg.max_concurrent_syncs as usize;
         let snaps = cfg.max_concurrent_snapshots as usize;
+        let fscks = cfg.max_concurrent_fsck as usize;
         let endpoints = Endpoints::new(&cfg);
         let balloon = BalloonCtl::new(&cfg);
         let trash = TrashQueue::new(storage::trash_dir(&cfg));
@@ -665,11 +689,16 @@ impl Manager {
             trash,
             proactive_evictions_total: AtomicU64::new(0),
             proactive_infeasible_logged: AtomicBool::new(false),
+            fsck: Arc::default(),
+            fsck_slots: Semaphore::new(fscks),
+            fsck_timeouts: Mutex::new(HashSet::new()),
             #[cfg(test)]
             evict_attempts: AtomicU64::new(0),
             shutting_down: AtomicBool::new(false),
             #[cfg(test)]
             save_gate: tokio::sync::RwLock::new(()),
+            #[cfg(test)]
+            resume_gate: tokio::sync::RwLock::new(()),
             #[cfg(test)]
             fake_allocated: Mutex::new(HashMap::new()),
             #[cfg(test)]
@@ -763,6 +792,7 @@ impl Manager {
                 "home-sandboxd: shutting down: VMMs that exit now stay as they are for the next startup reconcile"
             );
         }
+        self.fsck_slots.close();
         // Phase 5g: the unlink worker stops after the unlink in flight; the startup reconcile sweeps the rest.
         self.trash.shutdown();
     }
@@ -831,6 +861,20 @@ impl Manager {
             ));
         }
         Ok(())
+    }
+
+    fn refuse_if_shutting_down(&self) -> Result<(), Fail> {
+        if self.shutting_down() {
+            return Err(Fail::Capacity("home-sandboxd is shutting down".into()));
+        }
+        Ok(())
+    }
+
+    /// No boot once the operator paused the daemon or it is going down. A resume asks again after everything that takes
+    /// time: a pause followed by a restart must not find a VM it booted meanwhile (the reconcile would destroy it).
+    fn refuse_boots(&self) -> Result<(), Fail> {
+        self.refuse_if_shutting_down()?;
+        self.refuse_if_paused()
     }
 
     /// Lock-map size (tests: entries are pruned on destroy/reap).
@@ -1444,6 +1488,7 @@ impl Manager {
             });
         }
         drop(staging);
+        self.forget_fsck_timeout(id);
         self.locks.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
         eprintln!(
             "home-sandboxd: {id}: evicted ({why}) in {} ms",
@@ -1689,12 +1734,7 @@ impl Manager {
             self.db().set_base_sha256(&id, &base_sum)?;
         }
         let (uid, gid) = self.user.ids(cid);
-        let (cfg, runner, gib, journal) = (
-            self.cfg.clone(),
-            self.runner.clone(),
-            row.disk_gib,
-            row.persistent,
-        );
+        let (cfg, runner, gib) = (self.cfg.clone(), self.runner.clone(), row.disk_gib);
         let id2 = id.clone();
         let upper = if resume {
             // Phase 4 `resume`: the kept upper (root's `0600` in a root `0700` dir since the stop) goes to this VM's
@@ -1750,7 +1790,7 @@ impl Manager {
             storage::vm_dir(&self.cfg, &id).join("upper.ext4")
         } else {
             tokio::task::spawn_blocking(move || {
-                storage::create_upper_with(&cfg, runner.as_ref(), &id2, gib, uid, gid, journal)
+                storage::create_upper(&cfg, runner.as_ref(), &id2, gib, uid, gid)
             })
             .await
             .map_err(|e| e.to_string())??
@@ -1864,7 +1904,7 @@ impl Manager {
         self.teardown_ex(row, final_state, remove_files, None)
     }
 
-    /// [`Self::teardown`]; OSS Phase 2: with `needs_fsck` the row's flag is set in the same statement as its final
+    /// [`Self::teardown`]; with `needs_fsck` the row's flag is set in the same statement as its final
     /// state, and a persistent sandbox's upper is never removed because its reclaim failed (only `remove_files`, a
     /// forced destroy, removes it).
     fn teardown_ex(&self, row: &Row, final_state: &str, remove_files: bool, needs_fsck: Option<bool>) {
@@ -1981,7 +2021,8 @@ impl Manager {
                     self.teardown(&row, "failed", false);
                     let _ = self.db().set_error(id, SIGTERM_OUTSIDE_UNIT_STOP);
                 } else {
-                    self.teardown(&row, "stopped", false);
+                    // Its upper was cut mid-write too: checked before its next boot.
+                    self.teardown_ex(&row, "stopped", false, Some(true));
                     let _ = self.db().set_error(id, "VM exited");
                 }
             }
@@ -2055,9 +2096,9 @@ impl Manager {
             let _ = self.db().set_error(id, FIRST_BOOT_STOPPED);
             return self.get(id);
         }
-        // OSS Phase 2: a persistent sandbox killed (or not down within the graceful window) needs an `e2fsck` before
-        // its next boot; a clean guest shutdown does not.
-        self.teardown_and_reap_ex(&row, "stopped", false, row.persistent.then_some(!clean))
+        // A sandbox killed (or not down within the graceful window) needs an `e2fsck` before its next boot, ephemeral or
+        // persistent; a clean guest shutdown does not.
+        self.teardown_and_reap_ex(&row, "stopped", false, Some(!clean))
             .await;
         self.get(id)
     }
@@ -2163,6 +2204,7 @@ impl Manager {
                 self.destroy_locked(&row, expire).await?;
             }
         }
+        self.forget_fsck_timeout(id);
         self.locks.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
         Ok(())
     }
@@ -2184,7 +2226,17 @@ impl Manager {
     /// twice), takes fresh leases and boots again on its upper in the background (`Accepted`). A stopped one whose base was removed, replaced (an EROFS rebuild)
     /// or never hashed can never be resumed either: `409 snapshot_expired` too (Phase 5 P1), so the client expires it and
     /// carries the thread to a fresh sandbox instead of leaving it asleep; the row itself is left `stopped` as it was.
+    ///
+    /// Runs in its own task, as a rebase does: an `e2fsck` of the upper may outlast the caller (a client may give
+    /// this call 5 s), and a request dropped halfway would free the sandbox lock with that `e2fsck` still writing.
     pub async fn resume(self: &Arc<Self>, id: &str) -> Result<Resumed, Fail> {
+        let (me, id) = (self.clone(), id.to_string());
+        tokio::spawn(async move { me.resume_task(&id).await })
+            .await
+            .map_err(|e| Fail::Internal(e.to_string()))?
+    }
+
+    async fn resume_task(self: &Arc<Self>, id: &str) -> Result<Resumed, Fail> {
         Self::check_id(id)?;
         // Read without the lock first: a stop holds it for its whole graceful shutdown, and destroyed rows never get a
         // lock entry.
@@ -2224,8 +2276,8 @@ impl Manager {
                 format!("sandbox {id} is isolated but its first boot never finished its isolation pass: it cannot be resumed"),
             ));
         }
-        // 1. The pause sentinel, before anything else that costs.
-        self.refuse_if_paused()?;
+        // 1. The pause sentinel (and a daemon going down), before anything else that costs.
+        self.refuse_boots()?;
         // 2. The kept upper.
         let upper = storage::vm_dir(&self.cfg, id).join("upper.ext4");
         if !std::fs::symlink_metadata(&upper).is_ok_and(|m| m.is_file()) {
@@ -2278,11 +2330,14 @@ impl Manager {
             let cap = u64::from(row.disk_gib) * GIB;
             self.check_persistent_quota(&self.db(), total, &allocated, cap, Some(id))?;
         }
-        // OSS Phase 2: an upper cut mid-write (kill, OOM, unclean exit, daemon crash) is repaired by the unprivileged
-        // `e2fsck -p -f` before anything boots on it; one it cannot repair is `409 upper_corrupt` and kept as it is.
-        if row.needs_fsck {
-            self.fsck_upper(id).await?;
-        }
+        // An upper cut mid-write (kill, OOM, unclean exit, daemon crash), or whose superblock shows damage, is repaired by
+        // the unprivileged `e2fsck -p -f` before anything boots on it, and before admission, so a corrupt one costs no
+        // other sandbox its disk. One it cannot repair is kept: `409 upper_corrupt` (persistent), or `failed` and
+        // `409 snapshot_expired` (ephemeral), so the client carries its thread to a fresh sandbox. Not on a pool below
+        // its floor: a write that fails there must not pass for damage.
+        self.refuse_below_floor()?;
+        self.check_upper(&row, FsckFor::Resume).await?;
+        self.refuse_boots()?;
         // 4. Admission (#77 #5) under the resume reserve (Phase 5e): its RAM and vCPUs count again, and its disk by
         // what its dormant upper has not allocated yet (tier 2 already counts the rest). Eviction-free (P2-1): a tier-2
         // refusal passes on only when evicting older `stopped` sandboxes (never itself) could cover it, and nothing is
@@ -2324,10 +2379,16 @@ impl Manager {
         if installed != booted {
             return Err(replaced(&installed));
         }
+        #[cfg(test)]
+        drop(self.resume_gate.read().await);
         // 6. Admission again (the hash may have taken a while), evicting on tier 2 under one `EVICT_DEADLINE`, fresh
-        // leases and `stopped -> starting` in one statement.
+        // leases and `stopped -> starting` in one statement. Paused or shutting down by now: refused before anything is
+        // evicted, and once more under the DB lock, so whoever pauses and then reads `active_vms` counts this one or it
+        // never starts.
+        self.refuse_boots()?;
         self.refuse_below_floor()?;
         self.admit_evicting(mode, &mut skipped, req_for, |db, _| {
+            self.refuse_boots()?;
             let ip = db
                 .free_ip(&self.cfg)
                 .map_err(internal)?
@@ -2691,7 +2752,7 @@ impl Manager {
         let fsck = tokio::task::spawn_blocking(move || storage::fsck_clone(&bin, &c, policy, fsck_to))
             .await
             .map_err(|e| Fail::Internal(e.to_string()))?
-            .map_err(Fail::Internal)?;
+            .map_err(|e| Fail::Internal(e.to_string()))?;
         let (store, probe, root, floor) = (
             self.store.clone(),
             self.probe.clone(),
@@ -3044,12 +3105,65 @@ impl Manager {
         Ok(dst)
     }
 
+    /// [`Self::fsck_upper`] on `row`'s upper when it needs one ([`storage::upper_fsck_reason`]); a healthy upper costs
+    /// one small read. `row` is `stopped` and its lock the caller's.
+    pub(crate) async fn check_upper(&self, row: &Row, what: FsckFor) -> Result<(), Fail> {
+        let (upper, flagged) = (
+            storage::vm_dir(&self.cfg, &row.id).join("upper.ext4"),
+            row.needs_fsck,
+        );
+        let why = tokio::task::spawn_blocking(move || storage::upper_fsck_reason(&upper, flagged))
+            .await
+            .map_err(|e| Fail::Internal(e.to_string()))?;
+        match why {
+            Some(why) => self.fsck_upper(row, why, what).await,
+            None => {
+                self.forget_fsck_timeout(&row.id);
+                Ok(())
+            }
+        }
+    }
+
+    fn fsck_timeouts(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.fsck_timeouts.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Tests: sandboxes whose next `e2fsck` timeout would be final.
+    #[cfg(test)]
+    pub(crate) fn fsck_timeouts_remembered(&self) -> usize {
+        self.fsck_timeouts().len()
+    }
+
+    fn forget_fsck_timeout(&self, id: &str) {
+        self.fsck_timeouts().remove(id);
+    }
+
     /// The unprivileged `e2fsck -p -f` ([`storage::fsck_clone`]: the fsck uid, `/dev/fd/3` opened `O_NOFOLLOW`, no
-    /// privileges, a deadline) on stopped sandbox `id`'s own upper, under its lock (the caller's). Exit `0..=3`
-    /// clears `needs_fsck` and records the repaired upper's allocation; anything else (exit `>= 4`, timeout, no run)
-    /// is `409 upper_corrupt` with the tail of its output, the row left `stopped` with `needs_fsck` and the upper
-    /// exactly as it was.
-    pub async fn fsck_upper(&self, id: &str) -> Result<storage::FsckRun, Fail> {
+    /// privileges, a deadline) on stopped sandbox `row`'s own upper, under its lock (the caller's) and in one of the
+    /// `SBX_MAX_CONCURRENT_FSCK` slots. `needs_fsck` is set before it starts, so one cut short is always repeated.
+    ///
+    /// * Exit `0..=3` clears `needs_fsck` and records the repaired upper's allocation.
+    /// * Damage it cannot repair ([`storage::FsckError::Uncorrected`]), or a second timeout in a row, is final: a
+    ///   persistent row stays `stopped` and the answer is `409 upper_corrupt` with the tail of the output; an ephemeral
+    ///   one becomes `failed` (terminal, reaped after `SBX_FAILED_TTL_S`) and the answer is `409 snapshot_expired`, as
+    ///   for every later `resume`.
+    /// * Anything else (the host could not run it to its end, or a first timeout) says nothing about the disk: `503`, the
+    ///   row `stopped`, the next `resume` tries again.
+    ///
+    /// The upper is kept in every case.
+    async fn fsck_upper(&self, row: &Row, why: storage::FsckReason, what: FsckFor) -> Result<(), Fail> {
+        let (id, why) = (row.id.as_str(), why.as_str());
+        // An error here is a closed semaphore: the daemon is shutting down.
+        let slot = self.fsck_slots.acquire().await;
+        // The wait may have been long.
+        match what {
+            FsckFor::Resume => self.refuse_boots()?,
+            FsckFor::Rebase => self.refuse_if_shutting_down()?,
+        }
+        let _slot = slot.map_err(|e| Fail::Internal(e.to_string()))?;
+        if !row.needs_fsck {
+            self.db().set_needs_fsck(id, true).map_err(internal)?;
+        }
         let upper = storage::vm_dir(&self.cfg, id).join("upper.ext4");
         let (bin, policy, to) = (
             self.cfg.e2fsck_bin.clone(),
@@ -3060,33 +3174,59 @@ impl Manager {
         let r = tokio::task::spawn_blocking(move || storage::fsck_clone(&bin, &upper, policy, to))
             .await
             .map_err(|e| Fail::Internal(e.to_string()))?;
-        match r {
+        self.fsck.record(&r);
+        let ms = t0.elapsed().as_millis();
+        let changed = || Fail::Conflict(format!("sandbox {id} changed during its e2fsck"));
+        let e = match r {
             Ok(run) => {
+                self.forget_fsck_timeout(id);
                 let alloc = dormant_upper_allocated(&self.cfg, id);
                 if !self.db().fsck_passed(id, alloc).map_err(internal)? {
-                    return Err(Fail::Conflict(format!("sandbox {id} changed during its e2fsck")));
+                    return Err(changed());
                 }
                 eprintln!(
-                    "home-sandboxd: {id}: e2fsck of the upper exited {} in {} ms: needs_fsck cleared",
-                    run.code,
-                    t0.elapsed().as_millis()
+                    "home-sandboxd: {id}: e2fsck ({why}) exited {} in {ms} ms: needs_fsck cleared",
+                    run.code
                 );
-                Ok(run)
+                return Ok(());
             }
-            Err(e) => {
-                eprintln!(
-                    "home-sandboxd: {id}: e2fsck of the upper failed: {e}: upper kept, needs_fsck kept"
-                );
-                Err(coded(409, ERR_UPPER_CORRUPT, e))
+            Err(e) => e,
+        };
+        let last = match e {
+            storage::FsckError::Uncorrected(_) => true,
+            storage::FsckError::TimedOut(_) => !self.fsck_timeouts().insert(id.to_string()),
+            storage::FsckError::Host(_) => false,
+        };
+        // Only an ephemeral sandbox ends here; `needs_fsck` stays set in every case.
+        let failed = (last && !row.persistent).then(|| format!("upper filesystem corrupt ({why}): {e}"));
+        eprintln!(
+            "home-sandboxd: {id}: e2fsck ({why}) failed in {ms} ms: {e}: upper kept, {}",
+            match (&failed, last) {
+                (Some(_), _) => "sandbox failed",
+                (None, true) => "needs_fsck set",
+                (None, false) => "needs_fsck set, the next resume tries again",
             }
+        );
+        if !self.db().fsck_failed(id, failed.as_deref()).map_err(internal)? {
+            return Err(changed());
         }
+        Err(match failed {
+            Some(msg) => {
+                self.forget_fsck_timeout(id);
+                coded(409, "snapshot_expired", msg)
+            }
+            None if last => coded(409, ERR_UPPER_CORRUPT, e.to_string()),
+            None => Fail::Capacity(format!(
+                "the disk check of sandbox {id} did not complete, try again: {e}"
+            )),
+        })
     }
 
     /// `PATCH /v1/sandboxes/{id}`: change a sandbox's persistence, name, labels and TTL; returns the updated row.
     /// Unknown or destroyed: `404`; `failed`: `409`. Becoming persistent (`false -> true`, under the sandbox lock and
     /// [`Self::base_lock`]) must fit the persistent ceiling (`507 persistent_quota_exceeded`; a live upper at its cap,
-    /// a dormant one at what it allocates) and pins the base it booted on into `.store`. Its existing upper keeps the
-    /// journal it was made with: a journal-less one is repaired by `e2fsck -p -f` after any unclean stop
+    /// a dormant one at what it allocates) and pins the base it booted on into `.store`. Its existing upper stays as it
+    /// was made: a journal-less one (created up to v1.0.1) is repaired by `e2fsck -p -f` after any unclean stop
     /// (`needs_fsck`) all the same. Becoming ephemeral (`true -> false`) makes it reapable, evictable and deletable
     /// without `force` again; its pin is released with it (the store's GC counts persistent rows only).
     pub async fn update(&self, id: &str, p: PatchReq) -> Result<Row, Fail> {

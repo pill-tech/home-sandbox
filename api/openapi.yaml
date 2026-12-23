@@ -288,7 +288,7 @@ paths:
       operationId: killSandbox
       summary: Hard stop (the VM is killed); the disk is kept for `resume`.
       description: |
-        A persistent sandbox is left `stopped` with `needs_fsck`, so its next resume checks its disk first.
+        The sandbox is left `stopped` with `needs_fsck`, so its next resume checks its disk first.
         A persistent sandbox killed before its first boot completed (still `starting`) has no disk worth resuming:
         it ends `failed`, its `error` "stopped before its first boot finished" (`FIRST_BOOT_STOPPED`); destroy it and
         create it again.
@@ -319,8 +319,11 @@ paths:
       summary: Boot a stopped sandbox again on its kept disk.
       description: |
         `200` when it is already running or starting, `202` when the resume was accepted (poll until `running`).
-        A persistent sandbox whose disk needs it runs `e2fsck` first (`409 upper_corrupt` when it cannot be
-        repaired; the disk is kept as it is).
+        A disk that needs it (`needs_fsck`, or its ext4 superblock shows damage) goes through `e2fsck` first. When it
+        cannot be repaired, a persistent sandbox stays `stopped` with its disk kept (`409 upper_corrupt`); an ephemeral
+        one ends `failed` (`409 snapshot_expired`, now and on every later resume). A check the host could not complete
+        (`e2fsck` was killed or did not run properly, or ran out of time once) is `503 capacity_exhausted` with the
+        sandbox still `stopped`: try again. A second timeout in a row counts as a disk that cannot be repaired.
       responses:
         "200":
           description: Already running or starting.
@@ -627,6 +630,8 @@ paths:
           $ref: "#/components/responses/Conflict"
         "500":
           $ref: "#/components/responses/Internal"
+        "503":
+          $ref: "#/components/responses/Unavailable"
         "507":
           $ref: "#/components/responses/InsufficientStorage"
 
@@ -926,9 +931,9 @@ components:
         - `name_conflict` (409): another non-destroyed sandbox has that name.
         - `persistent_sandbox` (409): destroying a persistent sandbox needs `?force=true`.
         - `sandbox_stopping` (409): the sandbox is still stopping.
-        - `snapshot_expired` (409): the sandbox's kept disk or base is gone; it cannot resume.
+        - `snapshot_expired` (409): the sandbox's kept disk or base is gone or damaged; it cannot resume.
         - `snapshot_requires_stop` (409): stop the sandbox (or pass `allow_slow_freeze`) to save it.
-        - `upper_corrupt` (409): `e2fsck` could not repair the sandbox's disk (kept as it is).
+        - `upper_corrupt` (409): `e2fsck` could not repair the persistent sandbox's disk (kept).
         - `not_running` (409): the sandbox is not running.
         - `not_exportable` (409): the sandbox is neither running nor stopped.
         - `not_persistent` (409): only a persistent sandbox can be rebased.
@@ -937,7 +942,8 @@ components:
         - `internal` (500): an unexpected failure on the host.
         - `unsupported` (501): the guest agent predates the feature.
         - `agent_unavailable` (502): the guest agent could not be reached or failed.
-        - `capacity_exhausted` (503): admission refused (VMs, vCPU, RAM, disk or concurrent syncs).
+        - `capacity_exhausted` (503): admission refused (VMs, vCPU, RAM, disk or concurrent syncs), a disk check before a
+          resume or an `in_place` rebase that did not complete, or the daemon is shutting down. Try again.
         - `provider_paused` (503): the operator paused the daemon.
         - `endpoint_unconfigured` (503): this host serves no endpoints.
         - `agent_timeout` (504): the guest agent stopped answering.
@@ -1662,7 +1668,7 @@ components:
         vmm_overhead_mib, ram_starting_mib, starting_vms, mem_admittable_mib, balloon_free_page_reporting,
         balloon_reclaim_enabled, balloon_reclaim_active, balloon_reclaim_pulses_total,
         balloon_reclaim_reclaimed_mib_total, balloon_reclaim_errors_total, balloon_reclaim_last_tick_at,
-        disk_free_pct, disk_floor_pct, snapshots_bytes, snapshots_budget_bytes, snap_budget_pct, warm_base_count,
+        fsck_runs_total, fsck_repairs_total, fsck_failures_total, disk_free_pct, disk_floor_pct, snapshots_bytes, snapshots_budget_bytes, snap_budget_pct, warm_base_count,
         active_committed_bytes, stopped_vms, active_caps_bytes, stopped_allocated_bytes, active_budget_bytes,
         active_budget_pct, tier2_evict_high_pct, tier2_evict_low_pct, trash_pending, trash_unlinked_total,
         proactive_evictions_total, persistent_vms, persistent_used_bytes, persistent_cap_bytes, fs_type, version]
@@ -1728,6 +1734,15 @@ components:
         balloon_reclaim_last_tick_at:
           type: [integer, "null"]
           description: Unix seconds of the reclaim controller's last tick; null until it first ticks.
+        fsck_runs_total:
+          type: integer
+          description: "`e2fsck` runs on stopped sandboxes' disks (before a resume, rebase or export) since the start."
+        fsck_repairs_total:
+          type: integer
+          description: Those that repaired something.
+        fsck_failures_total:
+          type: integer
+          description: Those that could not repair the disk, did not finish in time or could not run.
         disk_free_pct:
           type: [number, "null"]
         disk_floor_pct:

@@ -625,6 +625,17 @@ async fn health(State(s): State<AppState>) -> Result<Json<Value>, ApiErr> {
             "persistent_cap_bytes".into(),
             json!(crate::admission::persistent_cap_bytes(&m.cfg, total)),
         );
+        // `e2fsck` runs on stopped uppers before a resume, rebase or export: all, those that repaired something, and
+        // those that could not.
+        o.insert("fsck_runs_total".into(), json!(m.fsck.runs_total.load(SeqCst)));
+        o.insert(
+            "fsck_repairs_total".into(),
+            json!(m.fsck.repairs_total.load(SeqCst)),
+        );
+        o.insert(
+            "fsck_failures_total".into(),
+            json!(m.fsck.failures_total.load(SeqCst)),
+        );
         o.insert("fs_type".into(), json!(crate::storage::pool_fs_type_str(&m.cfg)));
         o.insert("version".into(), json!(env!("CARGO_PKG_VERSION")));
     }

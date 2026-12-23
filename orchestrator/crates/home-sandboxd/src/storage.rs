@@ -5,6 +5,7 @@ use crate::net::Runner;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const GIB: u64 = 1 << 30;
 
@@ -75,13 +76,14 @@ pub fn run_dir(cfg: &Config, id: &str) -> PathBuf {
     cfg.run_dir.join(id)
 }
 
+/// The template of a legacy journal-less upper (see [`create_upper_with`]).
 pub fn upper_template(cfg: &Config, gib: u32) -> PathBuf {
     cfg.bases_dir
         .join(".upper-templates")
         .join(format!("ext4-{gib}g.img"))
 }
 
-/// OSS Phase 2: the pre-formatted template of a persistent (journaled, `-J size=16`) upper of `gib` GiB.
+/// The pre-formatted template of a journaled (`-J size=16`) upper of `gib` GiB: what every new sandbox gets.
 pub fn upper_template_journal(cfg: &Config, gib: u32) -> PathBuf {
     cfg.bases_dir
         .join(".upper-templates")
@@ -102,13 +104,14 @@ pub fn create_upper(
     uid: u32,
     gid: u32,
 ) -> Result<PathBuf, String> {
-    create_upper_with(cfg, r, id, gib, uid, gid, false)
+    create_upper_with(cfg, r, id, gib, uid, gid, true)
 }
 
-/// [`create_upper`]; OSS Phase 2: with `journal` (a persistent sandbox) the upper gets a compact ext4 journal
-/// (`-O has_journal -J size=16`: at most 16 MiB of the sparse file, full metadata journaling across power loss,
-/// `kill` and OOM), from the `ext4-journal-<gib>g.img` template when one of exactly that size exists. An ephemeral
-/// upper stays journal-less (`-O ^has_journal`): it never outlives an unclean stop.
+/// [`create_upper`], which passes `journal`: the upper gets a compact ext4 journal (`-O has_journal -J size=16`: at
+/// most 16 MiB of the sparse file, full metadata journaling across power loss, `kill` and OOM), from the
+/// `ext4-journal-<gib>g.img` template when one of exactly that size exists. Every sandbox has one, ephemeral ones too:
+/// they are stopped and resumed for days. Without `journal`, the journal-less upper ephemeral sandboxes had up to
+/// v1.0.1 (tests only).
 pub fn create_upper_with(
     cfg: &Config,
     r: &dyn Runner,
@@ -389,6 +392,156 @@ pub fn clone_file(src: &Path, dst: &Path) -> Result<bool, String> {
     Ok(false)
 }
 
+/// `s_magic` of ext2/3/4.
+const EXT4_MAGIC: u16 = 0xEF53;
+/// `s_state` bits: cleanly unmounted; the kernel recorded an error.
+const EXT4_VALID_FS: u16 = 0x0001;
+const EXT4_ERROR_FS: u16 = 0x0002;
+/// `s_feature_compat` bit.
+const EXT4_COMPAT_HAS_JOURNAL: u32 = 0x0004;
+
+/// What an upper's primary ext4 superblock says about its health ([`inspect_ext4_superblock`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ext4Superblock {
+    Valid {
+        /// `EXT4_VALID_FS`. Only a journal-less file system loses it while mounted; a journaled one that was cut keeps
+        /// it and has its journal replayed by the next mount.
+        clean: bool,
+        /// `EXT4_ERROR_FS`.
+        has_errors: bool,
+        has_journal: bool,
+        error_count: u32,
+        /// The raw `s_state`.
+        state: u16,
+    },
+    InvalidMagic {
+        magic: u16,
+    },
+    /// The file ends inside the superblock.
+    TooSmall {
+        len: usize,
+    },
+}
+
+/// Read the primary ext4 superblock (1 KiB at offset 1024) of the regular file `path`: one `pread`, nothing written, a
+/// symlink never followed, a FIFO or device never waited on. Not for a mounted disk (a stopped sandbox's upper only).
+pub fn inspect_ext4_superblock(path: &Path) -> Result<Ext4Superblock, String> {
+    use std::os::unix::fs::{FileExt, OpenOptionsExt};
+    let err = |e: std::io::Error| format!("{}: {e}", path.display());
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(err)?;
+    if !f.metadata().map_err(err)?.file_type().is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    let mut sb = [0u8; 1024];
+    let mut len = 0;
+    while len < sb.len() {
+        match f.read_at(&mut sb[len..], (1024 + len) as u64) {
+            Ok(0) => return Ok(Ext4Superblock::TooSmall { len }),
+            Ok(n) => len += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(err(e)),
+        }
+    }
+    let u16_at = |o: usize| u16::from_le_bytes([sb[o], sb[o + 1]]);
+    let u32_at = |o: usize| u32::from_le_bytes([sb[o], sb[o + 1], sb[o + 2], sb[o + 3]]);
+    let magic = u16_at(0x38);
+    if magic != EXT4_MAGIC {
+        return Ok(Ext4Superblock::InvalidMagic { magic });
+    }
+    let state = u16_at(0x3A);
+    Ok(Ext4Superblock::Valid {
+        clean: state & EXT4_VALID_FS != 0,
+        has_errors: state & EXT4_ERROR_FS != 0,
+        has_journal: u32_at(0x5C) & EXT4_COMPAT_HAS_JOURNAL != 0,
+        error_count: u32_at(0x194),
+        state,
+    })
+}
+
+/// Why a stopped upper has to pass `e2fsck` before anything reads or boots it ([`upper_fsck_reason`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FsckReason {
+    /// Its row says so (`needs_fsck`: it was cut mid-write).
+    Flagged,
+    /// The guest's kernel recorded an ext4 error on it.
+    ErrorFs,
+    /// Never unmounted cleanly, and no journal to replay.
+    UncleanNoJournal,
+    /// No ext4 superblock where one must be.
+    InvalidSuperblock,
+    /// The superblock could not be read.
+    ReadFailed,
+}
+
+impl FsckReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FsckReason::Flagged => "stopped uncleanly",
+            FsckReason::ErrorFs => "ext4 errors recorded",
+            FsckReason::UncleanNoJournal => "not clean and no journal",
+            FsckReason::InvalidSuperblock => "no valid ext4 superblock",
+            FsckReason::ReadFailed => "superblock unreadable",
+        }
+    }
+}
+
+/// Whether the stopped upper at `path` needs an `e2fsck` first, and why. `None` costs one 1 KiB read: a clean upper, or
+/// a journaled one without recorded errors (the next mount replays its journal).
+pub fn upper_fsck_reason(path: &Path, needs_fsck: bool) -> Option<FsckReason> {
+    if needs_fsck {
+        return Some(FsckReason::Flagged);
+    }
+    match inspect_ext4_superblock(path) {
+        Ok(Ext4Superblock::Valid {
+            clean,
+            has_errors,
+            has_journal,
+            error_count,
+            ..
+        }) => {
+            if has_errors || error_count > 0 {
+                Some(FsckReason::ErrorFs)
+            } else if !clean && !has_journal {
+                Some(FsckReason::UncleanNoJournal)
+            } else {
+                None
+            }
+        }
+        Ok(Ext4Superblock::InvalidMagic { .. } | Ext4Superblock::TooSmall { .. }) => {
+            Some(FsckReason::InvalidSuperblock)
+        }
+        Err(e) => {
+            eprintln!("home-sandboxd: reading an upper's superblock: {e}");
+            Some(FsckReason::ReadFailed)
+        }
+    }
+}
+
+/// `e2fsck` runs on stopped uppers (before a resume, a rebase or an export), for `/v1/health`.
+#[derive(Debug, Default)]
+pub struct FsckCounters {
+    pub runs_total: AtomicU64,
+    /// Runs that fixed something (exit 1-3).
+    pub repairs_total: AtomicU64,
+    /// Runs that ended in an [`FsckError`] (uncorrected errors, a timeout, no usable run).
+    pub failures_total: AtomicU64,
+}
+
+impl FsckCounters {
+    pub fn record(&self, run: &Result<FsckRun, FsckError>) {
+        self.runs_total.fetch_add(1, Ordering::SeqCst);
+        match run {
+            Ok(r) if r.code > 0 => self.repairs_total.fetch_add(1, Ordering::SeqCst),
+            Ok(_) => 0,
+            Err(_) => self.failures_total.fetch_add(1, Ordering::SeqCst),
+        };
+    }
+}
+
 /// Who `e2fsck` runs as (P1-2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UserPolicy {
@@ -421,6 +574,35 @@ pub struct FsckRun {
     pub output: String,
 }
 
+/// Why an `e2fsck` did not pass. Only [`FsckError::Uncorrected`] says something about the file system.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FsckError {
+    /// It ran to its end and left errors it could not correct (exit 4-7), or it exited 8 or higher on an image that has
+    /// no ext4 superblock ([`no_ext4_superblock`]): `e2fsck` finds nothing to check there, however often it runs.
+    Uncorrected(String),
+    /// Killed at its deadline.
+    TimedOut(String),
+    /// The host's fault, or at least no verdict: it never started (open, chown, spawn), died of a signal (the OOM
+    /// killer), or exited 8 or higher (operational, usage, cancelled or library error) with the superblock in place.
+    Host(String),
+}
+
+impl std::fmt::Display for FsckError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (FsckError::Uncorrected(m) | FsckError::TimedOut(m) | FsckError::Host(m)) = self;
+        f.write_str(m)
+    }
+}
+
+/// `img` was read and has no ext4 superblock: a wrong magic, or it ends inside it. An image that cannot be read is no
+/// evidence (`false`).
+fn no_ext4_superblock(img: &Path) -> bool {
+    matches!(
+        inspect_ext4_superblock(img),
+        Ok(Ext4Superblock::InvalidMagic { .. } | Ext4Superblock::TooSmall { .. })
+    )
+}
+
 fn tail(s: &str, n: usize) -> String {
     let t = s.trim();
     let start = t
@@ -437,17 +619,17 @@ fn tail(s: &str, n: usize) -> String {
 /// process group and `PR_SET_NO_NEW_PRIVS`, and under [`UserPolicy::PerVm`] it runs as the fsck uid with no
 /// groups (the clone is that uid's `0600` for the run, root's `0600` again right after). Once e2fsck exits, or
 /// past `timeout`, the whole group is SIGKILLed before e2fsck is reaped (m-B); a timeout fails the check, and so does
-/// a pipe still held open 5 s later (a process that left the group). Exit 0 (clean) and 1-3 (errors fixed) pass; 4 and up (uncorrected
-/// errors, usage, cancelled, killed) fail. An empty `bin` skips the check.
+/// a pipe still held open 5 s later (a process that left the group). Exit 0 (clean) and 1-3 (errors fixed) pass; everything else is an
+/// [`FsckError`] that says whether the file system or the host is to blame. An empty `bin` skips the check.
 pub fn fsck_clone(
     bin: &Path,
     img: &Path,
     policy: UserPolicy,
     timeout: std::time::Duration,
-) -> Result<FsckRun, String> {
+) -> Result<FsckRun, FsckError> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
-    use std::os::unix::process::CommandExt;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
     // SAFETY: geteuid has no preconditions.
     let me = unsafe { libc::geteuid() };
     if bin.as_os_str().is_empty() {
@@ -462,16 +644,16 @@ pub fn fsck_clone(
         .write(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(img)
-        .map_err(|e| format!("{}: {e}", img.display()))?;
+        .map_err(|e| FsckError::Host(format!("{}: {e}", img.display())))?;
     let fd = file.as_raw_fd();
-    let fchown = |uid: u32| -> Result<(), String> {
+    let fchown = |uid: u32| -> Result<(), FsckError> {
         // SAFETY: fchown/fchmod on an fd we own.
         if unsafe { libc::fchown(fd, uid, uid) } != 0 || unsafe { libc::fchmod(fd, 0o600) } != 0 {
-            return Err(format!(
+            return Err(FsckError::Host(format!(
                 "chown {uid} {}: {}",
                 img.display(),
                 std::io::Error::last_os_error()
-            ));
+            )));
         }
         Ok(())
     };
@@ -479,7 +661,7 @@ pub fn fsck_clone(
         UserPolicy::Fixed => me,
         UserPolicy::PerVm { fsck_uid } => {
             if fsck_uid == 0 {
-                return Err("refusing to run e2fsck as root".into());
+                return Err(FsckError::Host("refusing to run e2fsck as root".into()));
             }
             fchown(fsck_uid)?;
             fsck_uid
@@ -530,7 +712,9 @@ pub fn fsck_clone(
         });
     }
     let res = (|| {
-        let mut child = cmd.spawn().map_err(|e| format!("{}: {e}", bin.display()))?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| FsckError::Host(format!("{}: {e}", bin.display())))?;
         let pid = child.id() as libc::pid_t;
         // m-B: each pipe is drained on its own thread, which sends what it kept when the pipe closes; the waits for
         // those are bounded below, so a process that escaped the group (setsid) and holds a pipe open cannot hang
@@ -620,24 +804,29 @@ pub fn fsck_clone(
         };
         let (o, e) = (collect(&out), collect(&err));
         if let Some(e) = wait_err {
-            return Err(format!("wait for e2fsck: {e}"));
+            return Err(FsckError::Host(format!("wait for e2fsck: {e}")));
         }
         if timed_out {
-            return Err(format!(
-                "e2fsck -p -f on the upper clone took longer than {} s: killed (treated as exit 8)",
+            return Err(FsckError::TimedOut(format!(
+                "e2fsck -p -f on the upper took longer than {} s: killed",
                 timeout.as_secs()
-            ));
+            )));
         }
-        let status = status.map_err(|e| format!("wait for e2fsck: {e}"))?;
+        let status = status.map_err(|e| FsckError::Host(format!("wait for e2fsck: {e}")))?;
         if held {
             // Only a process outside the group (it called setsid) can still hold the pipes: e2fsck never forks.
-            return Err(
-                "e2fsck left a process outside its group holding its output open (treated as exit 8)".into(),
-            );
+            return Err(FsckError::Host(
+                "e2fsck left a process outside its group holding its output open".into(),
+            ));
         }
         let mut msg = String::from_utf8_lossy(&o).into_owned();
         msg.push_str(&String::from_utf8_lossy(&e));
-        Ok((status.code().unwrap_or(8), msg))
+        status.code().map(|c| (c, msg)).ok_or_else(|| {
+            FsckError::Host(format!(
+                "e2fsck was killed by signal {}",
+                status.signal().unwrap_or(0)
+            ))
+        })
     })();
     // The clone is root's again before anything else reads it.
     let reclaimed = match policy {
@@ -647,10 +836,14 @@ pub fn fsck_clone(
     let (code, msg) = res?;
     reclaimed?;
     if code >= 4 {
-        return Err(format!(
-            "e2fsck -p -f on the upper clone exited {code}: {}",
-            tail(&msg, 400)
-        ));
+        let m = format!("e2fsck -p -f on the upper exited {code}: {}", tail(&msg, 400));
+        // The exit code is a bit mask: with 8 or more in it e2fsck did not finish its job, whatever else it says. That is
+        // also how it answers a destroyed superblock, so look once.
+        return Err(if code < 8 || no_ext4_superblock(img) {
+            FsckError::Uncorrected(m)
+        } else {
+            FsckError::Host(m)
+        });
     }
     Ok(FsckRun {
         code,
@@ -1434,7 +1627,7 @@ mod tests {
             ..Config::default()
         };
         std::fs::create_dir_all(&cfg.vms_dir).unwrap();
-        let tpl = upper_template(&cfg, 4);
+        let tpl = upper_template_journal(&cfg, 4);
         std::fs::create_dir_all(tpl.parent().unwrap()).unwrap();
         std::fs::File::create(&tpl).unwrap().set_len(4 * GIB).unwrap();
         let r = crate::net::tests::Recorder::new();
@@ -1446,6 +1639,129 @@ mod tests {
         let cp = r.calls().into_iter().find(|c| c.starts_with("cp ")).unwrap();
         assert!(cp.starts_with("cp --reflink=always --sparse=auto "), "{cp}");
         assert!(!cp.contains("--sparse=always"));
+    }
+
+    /// A real ext4 image of 64 MiB, with the `mkfs.ext4` feature arguments given (`None`: no e2fsprogs here).
+    fn ext4_image(dir: &Path, name: &str, features: &[&str]) -> Option<PathBuf> {
+        let img = dir.join(name);
+        std::fs::File::create(&img).unwrap().set_len(64 << 20).unwrap();
+        let st = tool("mkfs.ext4")
+            .args(["-q", "-F", "-m", "0"])
+            .args(features)
+            .arg(&img)
+            .status()
+            .ok()?;
+        assert!(st.success());
+        Some(img)
+    }
+
+    /// An e2fsprogs program, also where the sbin dirs are not on `PATH`.
+    fn tool(name: &str) -> std::process::Command {
+        let p = ["/usr/sbin", "/sbin"]
+            .map(|d| Path::new(d).join(name))
+            .into_iter()
+            .find(|p| p.is_file());
+        std::process::Command::new(p.unwrap_or_else(|| name.into()))
+    }
+
+    /// Set superblock fields with `debugfs`, which keeps the superblock's checksum right (as the kernel does).
+    fn set_super(img: &Path, fields: &[(&str, &str)]) {
+        for (k, v) in fields {
+            let st = tool("debugfs")
+                .args(["-w", "-R", &format!("set_super_value {k} {v}")])
+                .arg(img)
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+    }
+
+    const JOURNAL: [&str; 4] = ["-O", "has_journal", "-J", "size=4"];
+    const NO_JOURNAL: [&str; 2] = ["-O", "^has_journal"];
+
+    #[test]
+    fn superblocks_of_real_images_decide_whether_an_upper_is_checked() {
+        use std::os::unix::fs::FileExt;
+        let d = tempfile::tempdir().unwrap();
+        let Some(img) = ext4_image(d.path(), "journal.ext4", &JOURNAL) else {
+            eprintln!("skipping: no mkfs.ext4 here");
+            return;
+        };
+        let plain = ext4_image(d.path(), "plain.ext4", &NO_JOURNAL).unwrap();
+        let valid = |clean, has_errors, has_journal, error_count, state| Ext4Superblock::Valid {
+            clean,
+            has_errors,
+            has_journal,
+            error_count,
+            state,
+        };
+        let check = |p: &Path, sb: Ext4Superblock, why: Option<FsckReason>| {
+            assert_eq!(inspect_ext4_superblock(p).unwrap(), sb);
+            assert_eq!(upper_fsck_reason(p, false), why, "{sb:?}");
+            assert_eq!(upper_fsck_reason(p, true), Some(FsckReason::Flagged));
+        };
+        check(&img, valid(true, false, true, 0, 1), None);
+        check(&plain, valid(true, false, false, 0, 1), None);
+        // Cut: a journal is replayed by the mount, without one it takes an e2fsck.
+        set_super(&img, &[("state", "0")]);
+        set_super(&plain, &[("state", "0")]);
+        check(&img, valid(false, false, true, 0, 0), None);
+        check(
+            &plain,
+            valid(false, false, false, 0, 0),
+            Some(FsckReason::UncleanNoJournal),
+        );
+        // Errors the kernel recorded, journal or not, in either field.
+        set_super(&img, &[("state", "3")]);
+        check(&img, valid(true, true, true, 0, 3), Some(FsckReason::ErrorFs));
+        set_super(&img, &[("state", "1"), ("error_count", "7")]);
+        check(&img, valid(true, false, true, 7, 1), Some(FsckReason::ErrorFs));
+        set_super(&plain, &[("state", "2")]);
+        check(&plain, valid(false, true, false, 0, 2), Some(FsckReason::ErrorFs));
+        // e2fsck repairs both, and what it leaves needs no second run.
+        let e2fsck = Path::new("/usr/sbin/e2fsck");
+        if e2fsck.exists() {
+            for p in [&img, &plain] {
+                let t = std::time::Duration::from_secs(60);
+                let run = fsck_clone(e2fsck, p, UserPolicy::Fixed, t).unwrap();
+                assert!(run.code < 4, "{run:?}");
+                assert_eq!(upper_fsck_reason(p, false), None, "{run:?}");
+            }
+        }
+        // No magic, a truncated file, an empty one.
+        let f = std::fs::OpenOptions::new().write(true).open(&img).unwrap();
+        f.write_all_at(&[0, 0], 1080).unwrap();
+        check(
+            &img,
+            Ext4Superblock::InvalidMagic { magic: 0 },
+            Some(FsckReason::InvalidSuperblock),
+        );
+        for (len, got) in [(1500, 476), (1024, 0), (0, 0)] {
+            f.set_len(len).unwrap();
+            check(
+                &img,
+                Ext4Superblock::TooSmall { len: got },
+                Some(FsckReason::InvalidSuperblock),
+            );
+        }
+    }
+
+    #[test]
+    fn superblock_inspection_follows_no_symlink_and_waits_on_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let real = d.path().join("real");
+        std::fs::write(&real, vec![0u8; 4096]).unwrap();
+        let link = d.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let fifo = d.path().join("fifo");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        for p in [&link, &fifo, &d.path().to_path_buf(), &d.path().join("absent")] {
+            assert!(inspect_ext4_superblock(p).is_err(), "{}", p.display());
+            assert_eq!(upper_fsck_reason(p, false), Some(FsckReason::ReadFailed));
+        }
     }
 
     #[test]
@@ -1472,7 +1788,7 @@ mod tests {
         assert!(r
             .calls()
             .iter()
-            .any(|c| c.starts_with("mkfs.ext4 -q -F -m 0 -O ^has_journal")));
+            .any(|c| c.starts_with("mkfs.ext4 -q -F -m 0 -O has_journal -J size=16 -L sbx-upper ")));
         assert_eq!(
             std::fs::metadata(vm_dir(&cfg, &id)).unwrap().mode() & 0o777,
             0o700
@@ -1616,7 +1932,12 @@ mod tests {
         let f = std::fs::OpenOptions::new().write(true).open(&img).unwrap();
         f.write_all_at(&vec![0xffu8; 1 << 20], 1024).unwrap();
         drop(f);
-        assert!(fsck_clone(&e2fsck, &img, UserPolicy::Fixed, t).is_err());
+        let broken = || fsck_clone(&e2fsck, &img, UserPolicy::Fixed, t).unwrap_err();
+        // The real one exits 8 on a file system it cannot find, wiped or cut off: damage all the same.
+        assert!(matches!(broken(), FsckError::Uncorrected(_)), "{:?}", broken());
+        let f = std::fs::OpenOptions::new().write(true).open(&img).unwrap();
+        f.set_len(1500).unwrap();
+        assert!(matches!(broken(), FsckError::Uncorrected(_)), "{:?}", broken());
     }
 
     /// A stand-in `e2fsck` (shell script) that reports how it was run.
@@ -1675,7 +1996,10 @@ mod tests {
         );
         let t = std::time::Instant::now();
         let e = fsck_clone(&bin, &img, UserPolicy::Fixed, std::time::Duration::from_secs(1)).unwrap_err();
-        assert!(e.contains("killed"), "{e}");
+        assert!(
+            matches!(&e, FsckError::TimedOut(m) if m.contains("killed")),
+            "{e:?}"
+        );
         assert!(t.elapsed() < std::time::Duration::from_secs(10));
         let gc: i32 = std::fs::read_to_string(&pidf).unwrap().trim().parse().unwrap();
         // The background child was in the group: dead (gone, or a zombie waiting for init) within moments.
@@ -1691,6 +2015,63 @@ mod tests {
             dead || !Path::new("/proc").exists(),
             "grandchild {gc} survived the group kill"
         );
+    }
+
+    /// Only exit 4-7, or 8 and up without a superblock, is a verdict on the file system: whatever else goes wrong is the
+    /// host's.
+    #[test]
+    fn fsck_errors_say_who_is_to_blame() {
+        let d = tempfile::tempdir().unwrap();
+        let img = d.path().join("snap.ext4");
+        let mut sb = vec![0u8; 4096];
+        sb[1024 + 0x38..1024 + 0x3A].copy_from_slice(&EXT4_MAGIC.to_le_bytes());
+        std::fs::write(&img, &sb).unwrap();
+        let t = std::time::Duration::from_secs(30);
+        let run = |body: &str| fsck_clone(&probe(d.path(), body), &img, UserPolicy::Fixed, t);
+        for code in 0..=3 {
+            assert_eq!(run(&format!("exit {code}\n")).unwrap().code, code);
+        }
+        for code in 4..=7 {
+            let e = run(&format!("echo left; exit {code}\n")).unwrap_err();
+            assert!(
+                matches!(&e, FsckError::Uncorrected(m) if m.contains(&format!("exited {code}: left"))),
+                "{e:?}"
+            );
+        }
+        // Operational, with uncorrected errors too, usage, cancelled (SIGTERM), library.
+        for code in [8, 12, 16, 32, 36, 128] {
+            let e = run(&format!("exit {code}\n")).unwrap_err();
+            assert!(matches!(e, FsckError::Host(_)), "{code}: {e:?}");
+        }
+        for sig in [libc::SIGKILL, libc::SIGTERM, libc::SIGSEGV] {
+            let e = run(&format!("kill -{sig} $$\n")).unwrap_err();
+            assert!(
+                matches!(&e, FsckError::Host(m) if m.contains(&format!("signal {sig}"))),
+                "{e:?}"
+            );
+        }
+        // No superblock (wiped, cut off): 8 and up is damage, but what never gave an exit code still is not.
+        for bad in [vec![0u8; 4096], sb[..1500].to_vec()] {
+            std::fs::write(&img, &bad).unwrap();
+            for code in [8, 12, 128] {
+                let e = run(&format!("exit {code}\n")).unwrap_err();
+                assert!(matches!(e, FsckError::Uncorrected(_)), "{code}: {e:?}");
+            }
+            let e = run("kill -9 $$\n").unwrap_err();
+            assert!(matches!(e, FsckError::Host(_)), "{e:?}");
+        }
+        // One that cannot be read is no evidence.
+        assert!(!no_ext4_superblock(&d.path().join("none")) && !no_ext4_superblock(d.path()));
+        std::fs::write(&img, &sb).unwrap();
+        let gone = fsck_clone(&d.path().join("no-such-e2fsck"), &img, UserPolicy::Fixed, t);
+        assert!(matches!(gone, Err(FsckError::Host(_))), "{gone:?}");
+        let no_img = fsck_clone(
+            &probe(d.path(), "exit 0\n"),
+            &d.path().join("none"),
+            UserPolicy::Fixed,
+            t,
+        );
+        assert!(matches!(no_img, Err(FsckError::Host(_))), "{no_img:?}");
     }
 
     /// The process is dead: gone, or a zombie waiting for its reaper, within a few seconds.
@@ -1771,7 +2152,10 @@ mod tests {
                 unsafe { libc::kill(p, libc::SIGKILL) };
             }
         }
-        assert!(e.contains("holding its output open"), "{e}");
+        assert!(
+            matches!(&e, FsckError::Host(m) if m.contains("holding its output open")),
+            "{e:?}"
+        );
         assert!(took < std::time::Duration::from_secs(15), "{took:?}");
     }
 

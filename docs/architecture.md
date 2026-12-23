@@ -38,7 +38,12 @@ Home Sandbox turns one Linux host into a pool of Firecracker microVMs ("sandboxe
 
 - **Ephemeral** sandboxes have a TTL and are destroyed on stop unless kept; a stopped one sleeps with its upper on
   disk and may be evicted for space.
-- **Persistent** sandboxes (`persistent: true`) get a journaled upper, no default TTL, and their base pinned by
+- Every upper is a journaled ext4. On a graceful stop the guest agent ends all processes and remounts the upper read-only
+  before it powers off, so the disk is clean. After any other stop the sandbox has `needs_fsck`, and the next resume runs
+  an unprivileged `e2fsck` first, as it does when the upper's superblock shows damage. A disk that cannot be repaired is
+  kept: a persistent sandbox answers `409 upper_corrupt`, an ephemeral one ends `failed` (`409 snapshot_expired`). A
+  check the host could not complete says nothing about the disk: `503`, and the next resume tries again.
+- **Persistent** sandboxes (`persistent: true`) get no default TTL, and their base pinned by
   SHA-256 (`bases/.store/<sha256>.erofs`), so they always boot on exactly the base they were created on. They are never
   reaped, evicted or expired; a crash leaves them `stopped` with `needs_fsck`, and the next resume repairs the upper
   first. `DELETE` needs `?force=true`.

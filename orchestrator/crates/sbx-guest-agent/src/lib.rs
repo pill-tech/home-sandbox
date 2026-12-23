@@ -25,7 +25,9 @@
 //!   one still starting), `bad_request` for a size outside `1..=1000` or an exec without a terminal, or `not_found`.
 //! * `SyncStart { path }` -> tar of `path` (relative to, and confined under, the sync root; symlinks are
 //!   archived as links, never followed), streamed as `SyncChunk`s, then `SyncDone { bytes }`.
-//! * `Shutdown` -> `Pong`, `sync(2)`, then reboot (Firecracker exits on the guest's reboot with `reboot=k`).
+//! * `Shutdown` -> `Pong`, then every process is ended, the upper made read-only (clean on disk) and the guest rebooted
+//!   (Firecracker exits on the guest's reboot with `reboot=k`), see [`shutdown`]. From then on `ExecStart`,
+//!   `SyncStart`, `PrepareSnapshot` and `TcpConnect` are refused with `shutting_down`.
 //! * `PrepareSnapshot { freeze }` -> hygiene, `FITRIM`, optional `FIFREEZE` held until `ThawSnapshot` (see
 //!   [`snapshot`]).
 //! * `TcpConnect { port }` -> connects to the guest's own `127.0.0.1:<port>` (5 s timeout; never another address,
@@ -34,6 +36,7 @@
 
 mod exec_ctl;
 mod pty;
+mod shutdown;
 pub mod snapshot;
 mod stdin_feed;
 
@@ -56,7 +59,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(crate) const BASE_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
@@ -95,9 +98,16 @@ pub struct AgentConfig {
     /// The active execs with an `exec_id`: shared by every connection of one agent (clones share it, like
     /// `SnapshotConfig::busy`), separate for each `simulated()`/`default()` instance.
     execs: Arc<ActiveExecs>,
+    /// Set by the first `Shutdown` and never cleared: nothing new starts, and a second `Shutdown` does nothing. Shared
+    /// by every connection of one agent, like `execs`.
+    shutting_down: Arc<AtomicBool>,
 }
 
 impl AgentConfig {
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
     /// Tests and mock VMs: sync root `root`, no power-off, a simulated snapshot pass under `root`.
     pub fn simulated(root: &Path) -> AgentConfig {
         AgentConfig {
@@ -106,6 +116,7 @@ impl AgentConfig {
             snapshot: snapshot::SnapshotConfig::simulated(root),
             env_file: None,
             execs: Arc::default(),
+            shutting_down: Arc::default(),
         }
     }
 }
@@ -118,6 +129,7 @@ impl Default for AgentConfig {
             snapshot: snapshot::SnapshotConfig::default(),
             env_file: Some(PathBuf::from("/etc/environment")),
             execs: Arc::default(),
+            shutting_down: Arc::default(),
         }
     }
 }
@@ -139,15 +151,31 @@ fn send_err(w: &Shared, code: &str, message: impl Into<String>) {
     );
 }
 
+/// Refuse a request that would start a writer (or hold the upper) while the guest is going down.
+fn refuse_shutting_down(w: &Shared) {
+    send_err(w, "shutting_down", "the guest is shutting down");
+}
+
 /// Serve one connection (any connected stream socket: vsock in the VM, a Unix socket in tests).
 pub fn serve_conn(stream: UnixStream, cfg: &AgentConfig) -> Result<(), ProtoError> {
     let mut reader = stream.try_clone()?;
     let w: Shared = Arc::new(Mutex::new(stream));
     match read_msg(&mut reader) {
         Ok(Message::Ping) => send(&w, &Message::Pong),
+        Ok(
+            Message::ExecStart(_)
+            | Message::SyncStart { .. }
+            | Message::PrepareSnapshot { .. }
+            | Message::TcpConnect { .. },
+        ) if cfg.is_shutting_down() => {
+            refuse_shutting_down(&w);
+            Ok(())
+        }
         Ok(Message::ExecStart(e)) => exec(e, reader, &w, cfg),
         Ok(Message::SyncStart { path }) => sync(path.as_deref(), &w, cfg),
-        Ok(Message::PrepareSnapshot { freeze }) => snapshot::prepare(freeze, reader, &w, &cfg.snapshot),
+        Ok(Message::PrepareSnapshot { freeze }) => {
+            snapshot::prepare(freeze, reader, &w, &cfg.snapshot, &cfg.shutting_down)
+        }
         Ok(Message::TcpConnect { port }) => tcp_tunnel(port, reader, &w),
         Ok(Message::ExecSignal { id, signal }) => {
             exec_signal(&id, signal, &w, cfg);
@@ -162,9 +190,13 @@ pub fn serve_conn(stream: UnixStream, cfg: &AgentConfig) -> Result<(), ProtoErro
             Ok(())
         }
         Ok(Message::Shutdown) => {
-            send(&w, &Message::Pong)?;
-            power_off(cfg);
-            Ok(())
+            // The latch first, so whoever has seen the answer can start nothing more.
+            let first = !cfg.shutting_down.swap(true, Ordering::SeqCst);
+            let sent = send(&w, &Message::Pong);
+            if first {
+                power_off(cfg);
+            }
+            sent
         }
         Ok(other) => {
             send_err(&w, "bad_request", format!("unexpected first frame {other:?}"));
@@ -238,15 +270,15 @@ fn exec_resize(id: &str, cols: u16, rows: u16, w: &Shared, cfg: &AgentConfig) {
     }
 }
 
+/// Stop every process, make the upper clean and reboot (see [`shutdown`]); nothing at all with `--no-poweroff`.
 fn power_off(cfg: &AgentConfig) {
     if !cfg.power_off {
         return;
     }
-    // SAFETY: plain syscalls without pointers.
-    unsafe {
-        libc::sync();
-        libc::reboot(libc::RB_AUTOBOOT);
-    }
+    shutdown::run(&shutdown::Guest {
+        upper: cfg.snapshot.rw_mount.clone(),
+        started: Instant::now(),
+    });
 }
 
 fn valid_env_key(k: &str) -> bool {
@@ -397,6 +429,13 @@ fn exec(e: ExecStart, mut reader: UnixStream, w: &Shared, cfg: &AgentConfig) -> 
             Some(p.master)
         }
     };
+    // A `Shutdown` since the request came in: do not start a writer behind its back. One that slips past this may outlive
+    // the shutdown's look at the process table (it stops once that is empty), but the upper still ends clean: it is made
+    // read-only, or frozen, after that whoever still writes.
+    if cfg.is_shutting_down() {
+        refuse_shutting_down(w);
+        return Ok(());
+    }
     let spawned = cmd.spawn();
     // The `Command` holds the parent's copies of a terminal's slave: they must close now, or the master never reads the
     // hangup (EIO) once the command and its children are gone.
@@ -996,6 +1035,44 @@ mod tests {
         let mut c = start(cfg(d.path()));
         write_msg(&mut c, &Message::Ping).unwrap();
         assert_eq!(read_msg(&mut c).unwrap(), Message::Pong);
+    }
+
+    /// Once `Shutdown` is answered nothing that could write starts any more, on any connection of the agent; probes and
+    /// a repeated `Shutdown` are still answered.
+    #[test]
+    fn a_shutdown_refuses_everything_that_could_start_a_writer() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = cfg(d.path());
+        let ask = |m: &Message| {
+            let mut c = start(cfg.clone());
+            write_msg(&mut c, m).unwrap();
+            read_msg(&mut c).unwrap()
+        };
+        assert_eq!(ask(&Message::Ping), Message::Pong);
+        assert!(!cfg.is_shutting_down());
+        assert_eq!(ask(&Message::Shutdown), Message::Pong);
+        assert!(cfg.is_shutting_down());
+        let marker = d.path().join("started");
+        for m in [
+            Message::ExecStart(ExecStart {
+                cmd: vec!["touch".into(), marker.to_string_lossy().into_owned()],
+                ..Default::default()
+            }),
+            Message::SyncStart { path: None },
+            Message::PrepareSnapshot { freeze: true },
+            Message::PrepareSnapshot { freeze: false },
+            Message::TcpConnect { port: 1 },
+        ] {
+            match ask(&m) {
+                Message::Error { code, .. } => assert_eq!(code, "shutting_down", "{m:?}"),
+                other => panic!("{m:?} answered {other:?}"),
+            }
+        }
+        assert!(!marker.exists());
+        assert_eq!(ask(&Message::Shutdown), Message::Pong);
+        assert_eq!(ask(&Message::Ping), Message::Pong);
+        // Another agent (its own config) is not affected.
+        assert!(!AgentConfig::simulated(d.path()).is_shutting_down());
     }
 
     #[test]

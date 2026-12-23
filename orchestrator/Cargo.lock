@@ -363,7 +363,7 @@ dependencies = [
 
 [[package]]
 name = "home-sandboxd"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "axum",
  "base64",
@@ -396,7 +396,7 @@ dependencies = [
 
 [[package]]
 name = "hsbx"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "axum",
  "base64",
@@ -613,7 +613,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pill-sandbox-home"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "flate2",
  "httparse",
@@ -807,7 +807,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "sbx-guest-agent"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "libc",
  "sbx-proto",
@@ -817,7 +817,7 @@ dependencies = [
 
 [[package]]
 name = "sbx-http-bridge"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "bytes",
  "http-body-util",
@@ -831,7 +831,7 @@ dependencies = [
 
 [[package]]
 name = "sbx-proto"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -840,7 +840,7 @@ dependencies = [
 
 [[package]]
 name = "sbx-snapstore"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "libc",
  "rusqlite",

@@ -539,6 +539,18 @@ async fn export_with_needs_fsck_reads_a_repaired_clone() {
         e.mgr.get(&id).unwrap().needs_fsck,
         "an export never clears the flag"
     );
+    // Errors the guest's kernel recorded are enough, without the flag.
+    let marked = put_stopped(&e, 0xe5, true, false, Some(&fx.img));
+    {
+        use std::os::unix::fs::FileExt;
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(upper_of(&e, &marked))
+            .unwrap();
+        f.write_all_at(&3u16.to_le_bytes(), 1024 + 0x3A).unwrap();
+    }
+    let (s, b, _) = export(&e, &marked, None).await;
+    assert_eq!((s, err(&json_of(&b))), (StatusCode::CONFLICT, "upper_corrupt"));
     // Not an ext4 image at all: refused as corrupt, nothing written.
     let junk = put_stopped(&e, 0xe3, true, false, None);
     let (s, b, _) = export(&e, &junk, None).await;
@@ -1071,6 +1083,35 @@ async fn watchdog_reap_skips_a_busy_sandbox() {
     drop(held);
     e.mgr.watchdog_tick().await;
     assert_eq!(state(&busy), "destroyed", "reaped at the next tick");
+}
+
+/// An `in_place` rebase whose `e2fsck` the host killed is no verdict on the disk: `503`, the row still on its old base
+/// and flagged, and the same rebase goes through once `e2fsck` works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rebase_in_place_is_retryable_when_the_host_failed_its_e2fsck() {
+    let (_sd, stub) = fsck_stub();
+    let e = env_with(|c| c.e2fsck_bin = stub.clone());
+    install_dev(&e);
+    let id = put_stopped(&e, 0xa7, true, true, None);
+    let uri = format!("/v1/sandboxes/{id}/rebase");
+    let body = || Some(json!({"target_base": "dev", "mode": "in_place"}));
+    set_stub(&stub, "kill -9 $$");
+    let (s, v) = call(&e.app, "POST", &uri, body()).await;
+    assert_eq!(
+        (s, err(&v)),
+        (StatusCode::SERVICE_UNAVAILABLE, "capacity_exhausted"),
+        "{v}"
+    );
+    let r = e.mgr.get(&id).unwrap();
+    assert_eq!(
+        (r.state.as_str(), r.base_image(), r.needs_fsck),
+        ("stopped", "smoke-docker", true)
+    );
+    set_stub(&stub, "exit 1");
+    let (s, v) = call(&e.app, "POST", &uri, body()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let r = e.mgr.get(&id).unwrap();
+    assert_eq!((r.base_image(), r.needs_fsck), ("dev", false));
 }
 
 /// P2-5: `base_lock` is not held across a rebase's repair / copy: a GC runs (and finishes) while one is in flight,

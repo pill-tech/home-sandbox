@@ -295,6 +295,12 @@ impl Drop for Freeze {
     }
 }
 
+/// The shutdown's last resort: `FIFREEZE` with nobody left to thaw it (the reboot follows). It flushes the file system
+/// and blocks every later write. Never `sync()` after it.
+pub(crate) fn freeze_for_good(mount: &Path) -> io::Result<()> {
+    ioctl_ptr(&File::open(mount)?, FIFREEZE, std::ptr::null_mut::<libc::c_int>())
+}
+
 /// What [`thaw_inherited`] found.
 #[derive(Debug, PartialEq, Eq)]
 pub enum InheritedFreeze {
@@ -342,6 +348,7 @@ pub fn prepare(
     mut reader: UnixStream,
     w: &crate::Shared,
     cfg: &SnapshotConfig,
+    shutting_down: &AtomicBool,
 ) -> Result<(), ProtoError> {
     if cfg.busy.swap(true, Ordering::SeqCst) {
         return send(
@@ -382,6 +389,11 @@ pub fn prepare(
     };
     if !freeze {
         return send(w, &Message::PrepareSnapshotDone(prep));
+    }
+    // The guest began to go down during the hygiene pass: a freeze now would only hold its shutdown up.
+    if shutting_down.load(Ordering::SeqCst) {
+        crate::refuse_shutting_down(w);
+        return Ok(());
     }
     let fz = match Freeze::new(&cfg.rw_mount, cfg.real_ioctls) {
         Ok(f) => Arc::new(f),

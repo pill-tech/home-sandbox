@@ -33,7 +33,7 @@
 use crate::config::GIB;
 use crate::db::Row;
 use crate::manager::{
-    Fail, Manager, ERR_BASE_NOT_FOUND, ERR_INVALID_INPUT, ERR_MUST_BE_STOPPED, ERR_NOT_EXPORTABLE,
+    Fail, FsckFor, Manager, ERR_BASE_NOT_FOUND, ERR_INVALID_INPUT, ERR_MUST_BE_STOPPED, ERR_NOT_EXPORTABLE,
     ERR_NOT_PERSISTENT, ERR_UPPER_CORRUPT,
 };
 use crate::storage;
@@ -756,10 +756,16 @@ impl Manager {
         // A cut upper is read from a private, repaired clone, and an intact one from a private reflink clone where the
         // pool can make one (instant): either way the sandbox may go on (resume, stop, reap) without waiting for the
         // export. Otherwise the upper itself is read, under the lock, for at most the deadline.
-        let (cfg, sid, up, fsck) = (self.cfg.clone(), id.to_string(), upper.clone(), row.needs_fsck);
+        let (cfg, sid, up, flagged, counters) = (
+            self.cfg.clone(),
+            id.to_string(),
+            upper.clone(),
+            row.needs_fsck,
+            self.fsck.clone(),
+        );
         let cloned = tokio::task::spawn_blocking(move || {
-            if fsck {
-                repaired_clone(&cfg, &sid, &up, "export").map(Some)
+            if let Some(why) = storage::upper_fsck_reason(&up, flagged) {
+                repaired_clone(&cfg, &counters, &sid, &up, "export", why).map(Some)
             } else if storage::pool_can_reflink(&cfg) {
                 private_clone(&cfg, &sid, &up, "export").map(Some)
             } else {
@@ -911,9 +917,7 @@ impl Manager {
         let previous_base_sha256 = row.base_sha256.clone();
         match mode {
             RebaseMode::InPlace => {
-                if row.needs_fsck {
-                    self.fsck_upper(id).await?;
-                }
+                self.check_upper(&row, FsckFor::Rebase).await?;
                 let _bases = self.base_lock.clone().lock_owned().await;
                 if !self
                     .db()
@@ -964,8 +968,8 @@ impl Manager {
             dir.join("upper.ext4.new"),
             dir.join("upper.ext4.bak"),
         );
-        let src = if row.needs_fsck {
-            repaired_clone(cfg, id, &upper, "rebase")?
+        let src = if let Some(why) = storage::upper_fsck_reason(&upper, row.needs_fsck) {
+            repaired_clone(cfg, &self.fsck, id, &upper, "rebase", why)?
         } else {
             upperfs::open_image(&upper)
                 .map_err(|e| Fail::Conflict(format!("sandbox {id} has no readable upper: {e}")))?
@@ -1236,9 +1240,11 @@ fn private_clone(
 /// clone cannot be repaired; the upper itself is never written.
 fn repaired_clone(
     cfg: &crate::config::Config,
+    counters: &storage::FsckCounters,
     id: &str,
     upper: &Path,
     what: &str,
+    why: storage::FsckReason,
 ) -> Result<std::fs::File, Fail> {
     std::fs::create_dir_all(&cfg.spool_dir).map_err(|e| Fail::Internal(format!("spool dir: {e}")))?;
     let clone = cfg
@@ -1251,13 +1257,17 @@ fn repaired_clone(
         &clone,
         storage::UserPolicy::for_daemon(cfg.fsck_uid()),
         Duration::from_secs(cfg.fsck_timeout_s),
-    )
-    .map_err(|e| {
-        eprintln!("home-sandboxd: {id}: e2fsck of a private upper clone for {what} failed: {e}: upper kept as it is");
-        coded(409, ERR_UPPER_CORRUPT, e)
+    );
+    counters.record(&run);
+    let why = why.as_str();
+    let run = run.map_err(|e| {
+        eprintln!(
+            "home-sandboxd: {id}: e2fsck ({why}) of a private upper clone for {what} failed: {e}: upper kept as it is"
+        );
+        coded(409, ERR_UPPER_CORRUPT, e.to_string())
     })?;
     eprintln!(
-        "home-sandboxd: {id}: e2fsck of a private upper clone for {what} exited {}",
+        "home-sandboxd: {id}: e2fsck ({why}) of a private upper clone for {what} exited {}",
         run.code
     );
     upperfs::open_image(&clone).map_err(Fail::Internal)

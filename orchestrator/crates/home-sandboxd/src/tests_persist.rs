@@ -160,13 +160,11 @@ async fn persistent_create_is_journaled_pinned_and_delete_guarded() {
         (Some(true), Some("keeper")),
         "{v}"
     );
-    // An ephemeral upper stays journal-less.
+    // An ephemeral upper is journaled the same way.
     let eph = create_ok(&e, json!({})).await;
-    assert!(e
-        .runner
-        .calls()
-        .iter()
-        .any(|c| c.starts_with("mkfs.ext4 -q -F -m 0 -O ^has_journal -L sbx-upper ") && c.contains(&eph)));
+    assert!(e.runner.calls().iter().any(|c| c
+        .starts_with("mkfs.ext4 -q -F -m 0 -O has_journal -J size=16 -L sbx-upper ")
+        && c.contains(&eph)));
     for uri in [
         format!("/v1/sandboxes/{id}"),
         format!("/v1/sandboxes/{id}?force=false"),
@@ -567,23 +565,20 @@ fn set_stub(p: &Path, body: &str) {
     std::fs::rename(&tmp, p).unwrap();
 }
 
-/// Resume with `needs_fsck`: e2fsck exit 0..=3 clears the flag and boots; exit >= 4 or a timeout is
+/// Resume with `needs_fsck`: e2fsck exit 0..=3 clears the flag and boots; errors it leaves uncorrected (exit 4..=7) are
 /// `409 upper_corrupt`, the row left `stopped` + `needs_fsck` and the upper intact.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn resume_runs_e2fsck_and_never_loses_a_corrupt_upper() {
     let (_d, stub) = fsck_stub();
-    let e = env_with(|c| {
-        c.e2fsck_bin = stub.clone();
-        c.fsck_timeout_s = 1;
-    });
+    let e = env_with(|c| c.e2fsck_bin = stub.clone());
     let id = create_ok(&e, json!({"persistent": true})).await;
+    put_superblock(&e, &id, 1, JOURNALED, 0);
     scribble(&e, &id, &[(4096, b"keep-me!".to_vec())]);
     kill(&e, &id).await;
     let resume = format!("/v1/sandboxes/{id}/resume");
     for bad in [
         "echo 'UNEXPECTED INCONSISTENCY; RUN fsck MANUALLY'; exit 4",
-        "exit 8",
-        "exec /bin/sleep 5",
+        "exit 5",
     ] {
         set_stub(&stub, bad);
         let (s, v) = call(&e.app, "POST", &resume, None).await;
@@ -620,6 +615,550 @@ async fn resume_runs_e2fsck_and_never_loses_a_corrupt_upper() {
     let (s, v) = call(&e.app, "POST", &resume, None).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{v}");
     wait_state(&e, &id, "running").await;
+}
+
+/// `s_feature_compat` with `EXT4_FEATURE_COMPAT_HAS_JOURNAL`.
+const JOURNALED: u32 = 4;
+
+/// Give the mock's unformatted upper the superblock fields the daemon looks at.
+fn put_superblock(e: &Env, id: &str, state: u16, compat: u32, errors: u32) {
+    use std::os::unix::fs::FileExt;
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(upper_of(e, id))
+        .unwrap();
+    for (at, b) in [
+        (0x38, &0xEF53u16.to_le_bytes()[..]),
+        (0x3A, &state.to_le_bytes()[..]),
+        (0x5C, &compat.to_le_bytes()[..]),
+        (0x194, &errors.to_le_bytes()[..]),
+    ] {
+        f.write_all_at(b, 1024 + at).unwrap();
+    }
+}
+
+/// `(runs, repairs, failures)` as `/v1/health` reports them.
+async fn fsck_totals(e: &Env) -> (u64, u64, u64) {
+    let (s, v) = call(&e.app, "GET", "/v1/health", None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let n = |k: &str| v[k].as_u64().unwrap_or_else(|| panic!("no {k}: {v}"));
+    (
+        n("fsck_runs_total"),
+        n("fsck_repairs_total"),
+        n("fsck_failures_total"),
+    )
+}
+
+/// A graceful stop whose guest powers off by itself at once.
+async fn stop_cleanly(e: &Env, id: &str) {
+    let app = e.app.clone();
+    let path = format!("/v1/sandboxes/{id}/stop");
+    let t = tokio::spawn(async move { call(&app, "POST", &path, None).await });
+    wait_db_state(e, id, "stopping").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    e.backend.die_of(id, 0);
+    let (s, v) = t.await.unwrap();
+    assert_eq!((s, v["state"].as_str()), (StatusCode::OK, Some("stopped")), "{v}");
+}
+
+/// An ephemeral sandbox is tracked like a persistent one: a kill, a stop its guest never completes and a VMM that
+/// exits on its own set `needs_fsck`; a clean stop does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unclean_ephemeral_stops_need_an_fsck_and_clean_ones_do_not() {
+    let (_d, stub) = fsck_stub();
+    let e = env_with(|c| c.e2fsck_bin = stub.clone());
+    let id = create_ok(&e, json!({})).await;
+    put_superblock(&e, &id, 1, JOURNALED, 0);
+    let resume = format!("/v1/sandboxes/{id}/resume");
+    let mut runs = 0;
+    for how in ["kill", "timeout", "exit"] {
+        match how {
+            "kill" => kill(&e, &id).await,
+            "timeout" => {
+                let (s, _) = call(&e.app, "POST", &format!("/v1/sandboxes/{id}/stop"), None).await;
+                assert_eq!(s, StatusCode::OK);
+            }
+            _ => {
+                e.backend.die_of(&id, libc::SIGKILL);
+                wait_db_state(&e, &id, "stopped").await;
+            }
+        }
+        let r = row(&e, &id);
+        assert_eq!((r.state.as_str(), r.needs_fsck), ("stopped", true), "{how}");
+        let (s, v) = call(&e.app, "POST", &resume, None).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{how}: {v}");
+        wait_state(&e, &id, "running").await;
+        assert!(!row(&e, &id).needs_fsck, "{how}");
+        runs += 1;
+        assert_eq!(fsck_totals(&e).await, (runs, 0, 0), "{how}");
+    }
+    stop_cleanly(&e, &id).await;
+    assert!(!row(&e, &id).needs_fsck);
+    let (s, v) = call(&e.app, "POST", &resume, None).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    assert_eq!(
+        fsck_totals(&e).await,
+        (runs, 0, 0),
+        "a clean upper is not checked"
+    );
+}
+
+/// An upper whose row is not flagged is checked by what its superblock says, and by nothing else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resume_checks_an_unflagged_upper_by_its_superblock() {
+    let (_d, stub) = fsck_stub();
+    let e = env_with(|c| c.e2fsck_bin = stub.clone());
+    let id = create_ok(&e, json!({})).await;
+    let resume = format!("/v1/sandboxes/{id}/resume");
+    set_stub(&stub, "exit 1");
+    // (s_state, s_feature_compat, s_error_count) -> whether e2fsck runs.
+    let mut n = 0;
+    for (state, compat, errors, checked) in [
+        (1, JOURNALED, 0, false),
+        (0, JOURNALED, 0, false),
+        (1, 0, 0, false),
+        (0, 0, 0, true),
+        (3, JOURNALED, 0, true),
+        (1, JOURNALED, 3796, true),
+    ] {
+        stop_cleanly(&e, &id).await;
+        put_superblock(&e, &id, state, compat, errors);
+        let (s, v) = call(&e.app, "POST", &resume, None).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+        wait_state(&e, &id, "running").await;
+        n += u64::from(checked);
+        assert_eq!(fsck_totals(&e).await, (n, n, 0), "{state} {compat} {errors}");
+    }
+}
+
+/// An ephemeral upper `e2fsck` cannot repair ends the sandbox: `failed` with its upper kept, `409 snapshot_expired`,
+/// and the same answer without another `e2fsck` from then on. The flag is set even where only the superblock told.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unrepairable_ephemeral_upper_is_snapshot_expired() {
+    let (_d, stub) = fsck_stub();
+    let e = env_with(|c| c.e2fsck_bin = stub.clone());
+    let mut failures = 0;
+    for bad in [
+        "echo 'UNEXPECTED INCONSISTENCY; RUN fsck MANUALLY'; exit 4",
+        "exit 6",
+    ] {
+        let id = create_ok(&e, json!({})).await;
+        stop_cleanly(&e, &id).await;
+        put_superblock(&e, &id, 2, 0, 9);
+        scribble(&e, &id, &[(4096, b"evidence".to_vec())]);
+        assert!(!row(&e, &id).needs_fsck);
+        set_stub(&stub, bad);
+        let resume = format!("/v1/sandboxes/{id}/resume");
+        let (s, v) = call(&e.app, "POST", &resume, None).await;
+        assert_eq!((s, err(&v)), (StatusCode::CONFLICT, "snapshot_expired"), "{v}");
+        let r = row(&e, &id);
+        assert_eq!((r.state.as_str(), r.needs_fsck), ("failed", true), "{bad}");
+        let why = r.error.unwrap();
+        assert!(
+            why.starts_with("upper filesystem corrupt (ext4 errors recorded): "),
+            "{why}"
+        );
+        assert_eq!(read_upper(&e, &id, 4096, 8), b"evidence");
+        failures += 1;
+        assert_eq!(fsck_totals(&e).await, (failures, 0, failures));
+        // Terminal: no second run, whatever e2fsck would say now.
+        set_stub(&stub, "exit 0");
+        let (s, v) = call(&e.app, "POST", &resume, None).await;
+        assert_eq!((s, err(&v)), (StatusCode::CONFLICT, "snapshot_expired"), "{v}");
+        assert_eq!(fsck_totals(&e).await, (failures, 0, failures));
+    }
+    // A persistent one is never lost, and is flagged from then on.
+    let id = create_ok(&e, json!({"persistent": true})).await;
+    stop_cleanly(&e, &id).await;
+    put_superblock(&e, &id, 3, JOURNALED, 0);
+    set_stub(&stub, "exit 4");
+    let (s, v) = call(&e.app, "POST", &format!("/v1/sandboxes/{id}/resume"), None).await;
+    assert_eq!((s, err(&v)), (StatusCode::CONFLICT, "upper_corrupt"), "{v}");
+    let r = row(&e, &id);
+    assert_eq!((r.state.as_str(), r.needs_fsck), ("stopped", true));
+    assert!(upper_of(&e, &id).is_file());
+}
+
+/// A stopped sandbox whose row is not flagged but whose superblock asks for an `e2fsck`.
+async fn stopped_with_errors(e: &Env, persistent: bool) -> String {
+    let id = create_ok(e, json!({ "persistent": persistent })).await;
+    stop_cleanly(e, &id).await;
+    put_superblock(e, &id, 3, JOURNALED, 7);
+    scribble(e, &id, &[(4096, b"keep-me!".to_vec())]);
+    assert!(!row(e, &id).needs_fsck);
+    id
+}
+
+fn launches(e: &Env) -> usize {
+    e.backend.launched.lock().unwrap().len()
+}
+
+async fn resume(e: &Env, id: &str) -> (StatusCode, Value) {
+    call(&e.app, "POST", &format!("/v1/sandboxes/{id}/resume"), None).await
+}
+
+/// `resume` answered `503 code`; the sandbox is `stopped` as before, its upper kept, and nothing was launched.
+fn assert_refused(e: &Env, id: &str, got: &(StatusCode, Value), code: &str, launched: usize) {
+    let (s, v) = got;
+    assert_eq!((*s, err(v)), (StatusCode::SERVICE_UNAVAILABLE, code), "{v}");
+    let r = row(e, id);
+    assert_eq!((r.state.as_str(), r.ip, r.cid), ("stopped", None, None), "{r:?}");
+    assert_eq!(read_upper(e, id, 4096, 8), b"keep-me!");
+    assert_eq!(launches(e), launched, "nothing was launched");
+}
+
+/// Step 4 P2-2: an `e2fsck` the host could not run to its end is no verdict on the disk. `503`, the row `stopped` and
+/// flagged (even where only the superblock asked for the check), however often, and the sandbox comes up once it works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_e2fsck_the_host_failed_is_retryable() {
+    let (_d, stub) = fsck_stub();
+    let e = env_with(|c| c.e2fsck_bin = stub.clone());
+    for persistent in [false, true] {
+        let id = stopped_with_errors(&e, persistent).await;
+        let n = launches(&e);
+        let before = fsck_totals(&e).await;
+        // Killed (the OOM killer), operational error, cancelled, library error, not even started.
+        let bads = ["kill -9 $$", "exit 8", "exit 36", "exit 128", ""];
+        for bad in bads {
+            if bad.is_empty() {
+                std::fs::remove_file(&stub).unwrap();
+            } else {
+                set_stub(&stub, bad);
+            }
+            assert_refused(&e, &id, &resume(&e, &id).await, "capacity_exhausted", n);
+            assert!(row(&e, &id).needs_fsck, "{bad:?}");
+        }
+        let after = fsck_totals(&e).await;
+        let ran = bads.len() as u64;
+        assert_eq!(after, (before.0 + ran, before.1, before.2 + ran));
+        assert_eq!(e.mgr.fsck_timeouts_remembered(), 0);
+        set_stub(&stub, "exit 1");
+        let (s, v) = resume(&e, &id).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+        wait_state(&e, &id, "running").await;
+        assert!(!row(&e, &id).needs_fsck);
+    }
+}
+
+/// Step 4 P2-2: `e2fsck` exits 8 on an upper whose superblock is gone (wiped, or the file cut off inside it), and would
+/// for ever: that is damage, not the host's fault. The same exit with the superblock in place stays retryable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exit_8_is_final_only_without_a_superblock() {
+    use std::os::unix::fs::FileExt;
+    let (_d, stub) = fsck_stub();
+    let e = env_with(|c| c.e2fsck_bin = stub.clone());
+    for persistent in [false, true] {
+        for cut in [false, true] {
+            let id = stopped_with_errors(&e, persistent).await;
+            let n = launches(&e);
+            set_stub(&stub, "exit 8");
+            assert_refused(&e, &id, &resume(&e, &id).await, "capacity_exhausted", n);
+            let f = std::fs::File::options()
+                .write(true)
+                .open(upper_of(&e, &id))
+                .unwrap();
+            if cut {
+                f.set_len(1500).unwrap();
+            } else {
+                f.write_all_at(&[0; 1024], 1024).unwrap();
+            }
+            let len = f.metadata().unwrap().len();
+            // Killed before it could say anything: still no verdict.
+            set_stub(&stub, "kill -9 $$");
+            let (s, v) = resume(&e, &id).await;
+            assert_eq!(
+                (s, err(&v)),
+                (StatusCode::SERVICE_UNAVAILABLE, "capacity_exhausted"),
+                "{v}"
+            );
+            set_stub(&stub, "exit 8");
+            let (s, v) = resume(&e, &id).await;
+            let want = if persistent {
+                ("upper_corrupt", "stopped")
+            } else {
+                ("snapshot_expired", "failed")
+            };
+            assert_eq!((s, err(&v)), (StatusCode::CONFLICT, want.0), "{v}");
+            let r = row(&e, &id);
+            assert_eq!((r.state.as_str(), r.needs_fsck), (want.1, true));
+            assert_eq!(std::fs::metadata(upper_of(&e, &id)).unwrap().len(), len, "kept");
+            assert_eq!(launches(&e), n);
+        }
+    }
+}
+
+/// Step 4 P2-2: the first `e2fsck` timeout is retryable, the second in a row final (`failed` + `409 snapshot_expired`,
+/// or `409 upper_corrupt` for a persistent one), whatever else failed in between. A passed check and a destroy start
+/// the count again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_e2fsck_timeout_in_a_row_is_final() {
+    const SLOW: &str = "exec /bin/sleep 30";
+    let (_d, stub) = fsck_stub();
+    let e = env_with(|c| {
+        c.e2fsck_bin = stub.clone();
+        c.fsck_timeout_s = 1;
+    });
+    for persistent in [false, true] {
+        let id = stopped_with_errors(&e, persistent).await;
+        let n = launches(&e);
+        set_stub(&stub, SLOW);
+        assert_refused(&e, &id, &resume(&e, &id).await, "capacity_exhausted", n);
+        assert!(row(&e, &id).needs_fsck);
+        // A check that passes in between: the next timeout is a first one again.
+        set_stub(&stub, "exit 1");
+        assert_eq!(resume(&e, &id).await.0, StatusCode::ACCEPTED);
+        wait_state(&e, &id, "running").await;
+        kill(&e, &id).await;
+        assert_eq!(e.mgr.fsck_timeouts_remembered(), 0);
+        let n = launches(&e);
+        set_stub(&stub, SLOW);
+        assert_refused(&e, &id, &resume(&e, &id).await, "capacity_exhausted", n);
+        set_stub(&stub, "exit 8");
+        assert_refused(&e, &id, &resume(&e, &id).await, "capacity_exhausted", n);
+        set_stub(&stub, SLOW);
+        let want = if persistent {
+            ("upper_corrupt", "stopped")
+        } else {
+            ("snapshot_expired", "failed")
+        };
+        // Final from here on: no wake loop.
+        for _ in 0..2 {
+            let (s, v) = resume(&e, &id).await;
+            assert_eq!((s, err(&v)), (StatusCode::CONFLICT, want.0), "{v}");
+            let r = row(&e, &id);
+            assert_eq!((r.state.as_str(), r.needs_fsck), (want.1, true));
+            assert_eq!(read_upper(&e, &id, 4096, 8), b"keep-me!");
+        }
+        assert_eq!(launches(&e), n);
+        assert_eq!(e.mgr.fsck_timeouts_remembered(), usize::from(persistent));
+        e.mgr.destroy_with(&id, true).await.unwrap();
+        assert_eq!(e.mgr.fsck_timeouts_remembered(), 0, "forgotten with its sandbox");
+    }
+}
+
+/// Step 4 P2-2: below the pool's floor no `e2fsck` runs (its writes could fail and pass for damage).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_e2fsck_runs_below_the_disk_floor() {
+    let (_d, stub) = fsck_stub();
+    let e = env_with(|c| c.e2fsck_bin = stub.clone());
+    let id = stopped_with_errors(&e, false).await;
+    let n = launches(&e);
+    set_stub(&stub, "exit 4");
+    e.probe.disk.store(500, Ordering::SeqCst);
+    e.mgr.watchdog_tick().await;
+    assert!(!e.mgr.pool_ok());
+    assert_refused(&e, &id, &resume(&e, &id).await, "capacity_exhausted", n);
+    assert_eq!(fsck_totals(&e).await, (0, 0, 0));
+    e.probe.disk.store(5000, Ordering::SeqCst);
+    e.mgr.watchdog_tick().await;
+    set_stub(&stub, "exit 1");
+    assert_eq!(resume(&e, &id).await.0, StatusCode::ACCEPTED);
+    wait_state(&e, &id, "running").await;
+}
+
+/// How the daemon stops booting sandboxes, and the code a resume then answers.
+#[derive(Clone, Copy, Debug)]
+enum Halt {
+    Pause,
+    Shutdown,
+}
+
+impl Halt {
+    fn now(self, e: &Env) -> &'static str {
+        match self {
+            Halt::Pause => {
+                std::fs::write(&e.cfg.pause_file, b"").unwrap();
+                "provider_paused"
+            }
+            Halt::Shutdown => {
+                e.mgr.begin_shutdown();
+                "capacity_exhausted"
+            }
+        }
+    }
+}
+
+/// A stand-in `e2fsck` that logs `start` and runs until the returned `go` file exists. Also returns the log.
+fn gated_stub(d: &tempfile::TempDir, stub: &Path) -> (PathBuf, PathBuf) {
+    let (go, log) = (d.path().join("go"), d.path().join("log"));
+    std::fs::write(&log, b"").unwrap();
+    std::fs::set_permissions(&log, std::os::unix::fs::PermissionsExt::from_mode(0o666)).unwrap();
+    set_stub(
+        stub,
+        &format!(
+            "echo start >>{}; while [ ! -e {} ]; do /bin/sleep 0.02; done; exit 1",
+            log.display(),
+            go.display()
+        ),
+    );
+    (go, log)
+}
+
+fn starts(log: &Path) -> usize {
+    std::fs::read_to_string(log).unwrap().lines().count()
+}
+
+async fn wait_starts(log: &Path, n: usize) {
+    let t = Instant::now();
+    while starts(log) < n {
+        assert!(t.elapsed() < Duration::from_secs(10), "never {n} e2fsck runs");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn spawn_resume(e: &Env, id: &str) -> tokio::task::JoinHandle<(StatusCode, Value)> {
+    let (app, path) = (e.app.clone(), format!("/v1/sandboxes/{id}/resume"));
+    tokio::spawn(async move { call(&app, "POST", &path, None).await })
+}
+
+/// Step 4 P2-1: a pause or a shutdown that comes while a resume is in its `e2fsck` stops it there: `503`, the row
+/// `stopped`, no VM for the restart's reconcile to destroy. The flag is stored before `e2fsck` starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pause_or_shutdown_during_the_e2fsck_refuses_the_resume() {
+    for (halt, persistent) in [
+        (Halt::Pause, false),
+        (Halt::Shutdown, false),
+        (Halt::Pause, true),
+        (Halt::Shutdown, true),
+    ] {
+        let (d, stub) = fsck_stub();
+        let e = env_with(|c| c.e2fsck_bin = stub.clone());
+        let id = stopped_with_errors(&e, persistent).await;
+        let n = launches(&e);
+        let (go, log) = gated_stub(&d, &stub);
+        let t = spawn_resume(&e, &id);
+        wait_starts(&log, 1).await;
+        assert!(row(&e, &id).needs_fsck, "{halt:?}: stored before the run");
+        let code = halt.now(&e);
+        std::fs::write(&go, b"").unwrap();
+        assert_refused(&e, &id, &t.await.unwrap(), code, n);
+        assert!(!row(&e, &id).needs_fsck, "{halt:?}: the repair itself counts");
+        assert_eq!(fsck_totals(&e).await, (1, 1, 0));
+        if let Halt::Pause = halt {
+            std::fs::remove_file(&e.cfg.pause_file).unwrap();
+            put_superblock(&e, &id, 1, JOURNALED, 0);
+            assert_eq!(resume(&e, &id).await.0, StatusCode::ACCEPTED);
+            wait_state(&e, &id, "running").await;
+        } else {
+            // What the P2 was about: the restart keeps the sandbox.
+            let (_app, mgr, _) = restarted(&e);
+            assert_eq!(mgr.db().get(&id).unwrap().unwrap().state, "stopped");
+            assert!(upper_of(&e, &id).is_file());
+        }
+    }
+}
+
+/// At most `SBX_MAX_CONCURRENT_FSCK` runs at once. A resume still waiting for its turn is refused by a pause once it
+/// gets it, and by a shutdown at once, without an `e2fsck` of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2fsck_runs_are_bounded_and_a_waiting_resume_is_refused() {
+    for halt in [Halt::Pause, Halt::Shutdown] {
+        let (d, stub) = fsck_stub();
+        let e = env_with(|c| {
+            c.e2fsck_bin = stub.clone();
+            c.max_concurrent_fsck = 1;
+        });
+        let (a, b) = (
+            stopped_with_errors(&e, false).await,
+            stopped_with_errors(&e, false).await,
+        );
+        let n = launches(&e);
+        let (go, log) = gated_stub(&d, &stub);
+        let ta = spawn_resume(&e, &a);
+        wait_starts(&log, 1).await;
+        let tb = spawn_resume(&e, &b);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!tb.is_finished());
+        assert_eq!(starts(&log), 1, "the second one waits");
+        let code = halt.now(&e);
+        if let Halt::Shutdown = halt {
+            // Not held up by the first one, which still runs.
+            let got = tokio::time::timeout(Duration::from_secs(5), tb)
+                .await
+                .expect("refused at once");
+            assert_refused(&e, &b, &got.unwrap(), code, n);
+            assert!(!ta.is_finished());
+            std::fs::write(&go, b"").unwrap();
+        } else {
+            std::fs::write(&go, b"").unwrap();
+            assert_refused(&e, &b, &tb.await.unwrap(), code, n);
+        }
+        assert_refused(&e, &a, &ta.await.unwrap(), code, n);
+        assert_eq!(starts(&log), 1, "{halt:?}: no e2fsck for the refused one");
+    }
+}
+
+/// Step 4 P2-1: the same after the base hash, which may take as long: checked right before the lease and again under
+/// the DB lock that takes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pause_or_shutdown_after_the_base_hash_refuses_the_resume() {
+    for (halt, under_lock) in [
+        (Halt::Pause, false),
+        (Halt::Shutdown, false),
+        (Halt::Pause, true),
+        (Halt::Shutdown, true),
+    ] {
+        let e = env();
+        let id = create_ok(&e, json!({})).await;
+        scribble(&e, &id, &[(4096, b"keep-me!".to_vec())]);
+        stop_cleanly(&e, &id).await;
+        let n = launches(&e);
+        // Same bytes, new mtime: the resume has to hash the base again.
+        let base = e.cfg.bases_dir.join("smoke-docker.erofs");
+        let f = std::fs::File::options().write(true).open(&base).unwrap();
+        f.set_modified(std::time::SystemTime::now() + Duration::from_secs(5))
+            .unwrap();
+        assert!(!e.mgr.base_sum_cached(&base));
+        let gate = e.mgr.resume_gate.write().await;
+        let t = spawn_resume(&e, &id);
+        let t0 = Instant::now();
+        while !e.mgr.base_sum_cached(&base) {
+            assert!(t0.elapsed() < Duration::from_secs(10), "never hashed its base");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let code = if under_lock {
+            // The final admission is held up by the DB lock, past the first check, when the halt comes.
+            tokio::task::block_in_place(|| {
+                let db = e.mgr.db();
+                drop(gate);
+                std::thread::sleep(Duration::from_millis(300));
+                let code = halt.now(&e);
+                drop(db);
+                code
+            })
+        } else {
+            let code = halt.now(&e);
+            drop(gate);
+            code
+        };
+        assert_refused(&e, &id, &t.await.unwrap(), code, n);
+    }
+}
+
+/// A caller that gives up while `e2fsck` runs (a client may allow a resume only 5 s) changes nothing: the lock stays held, no
+/// second `e2fsck` ever runs beside the first, and the sandbox comes up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resume_dropped_during_its_e2fsck_goes_on_alone() {
+    let (d, stub) = fsck_stub();
+    let e = env_with(|c| c.e2fsck_bin = stub.clone());
+    let id = create_ok(&e, json!({})).await;
+    kill(&e, &id).await;
+    let log = d.path().join("log");
+    std::fs::write(&log, b"").unwrap();
+    std::fs::set_permissions(&log, std::os::unix::fs::PermissionsExt::from_mode(0o666)).unwrap();
+    let l = log.display();
+    set_stub(
+        &stub,
+        &format!("echo start >>{l}; /bin/sleep 1; echo end >>{l}; exit 1"),
+    );
+    let resume = format!("/v1/sandboxes/{id}/resume");
+    let gone = tokio::time::timeout(Duration::from_millis(400), call(&e.app, "POST", &resume, None)).await;
+    assert!(gone.is_err(), "the first caller gave up mid-check");
+    let (s, v) = call(&e.app, "POST", &resume, None).await;
+    assert!(matches!(s, StatusCode::OK | StatusCode::ACCEPTED), "{s} {v}");
+    wait_state(&e, &id, "running").await;
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "start\nend\n");
+    assert_eq!(fsck_totals(&e).await, (1, 1, 0));
 }
 
 /// `graceful_shutdown_persistent` stops a running persistent sandbox whose guest powers off in time (`needs_fsck =

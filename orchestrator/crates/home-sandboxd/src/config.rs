@@ -200,6 +200,8 @@ pub struct Config {
     pub e2fsck_bin: PathBuf,
     /// How long one `e2fsck` may run before its process group is killed and the save fails.
     pub fsck_timeout_s: u64,
+    /// `e2fsck` runs of stopped sandboxes' own uppers (a resume, an `in_place` rebase) at once; more wait their turn.
+    pub max_concurrent_fsck: u32,
     /// How long the guest's hygiene + trim pass may take before the save gives up.
     pub snap_prepare_timeout_s: u64,
     /// Saves running at once (more get 503).
@@ -331,6 +333,7 @@ impl Default for Config {
             tier2_evict_low_pct: 85.0,
             e2fsck_bin: "/usr/sbin/e2fsck".into(),
             fsck_timeout_s: 300,
+            max_concurrent_fsck: 4,
             snap_prepare_timeout_s: 300,
             max_concurrent_snapshots: 2,
             guest_init_on_free: false,
@@ -543,6 +546,7 @@ impl Config {
             "SBX_TIER2_EVICT_LOW_PCT" => self.tier2_evict_low_pct = parse(k, v)?,
             "SBX_E2FSCK" => self.e2fsck_bin = v.into(),
             "SBX_FSCK_TIMEOUT_S" => self.fsck_timeout_s = parse(k, v)?,
+            "SBX_MAX_CONCURRENT_FSCK" => self.max_concurrent_fsck = parse(k, v)?,
             "SBX_SNAP_PREPARE_TIMEOUT_S" => self.snap_prepare_timeout_s = parse(k, v)?,
             "SBX_MAX_CONCURRENT_SNAPSHOTS" => self.max_concurrent_snapshots = parse(k, v)?,
             "SBX_GUEST_INIT_ON_FREE" => self.guest_init_on_free = parse_bool(k, v)?,
@@ -854,6 +858,9 @@ impl Config {
         }
         if !(1..=3600).contains(&self.fsck_timeout_s) {
             return Err("SBX_FSCK_TIMEOUT_S must be 1..=3600".into());
+        }
+        if !(1..=64).contains(&self.max_concurrent_fsck) {
+            return Err("SBX_MAX_CONCURRENT_FSCK must be 1..=64".into());
         }
         if !(1..=3600).contains(&self.snap_prepare_timeout_s) {
             return Err("SBX_SNAP_PREPARE_TIMEOUT_S must be 1..=3600".into());
@@ -1272,6 +1279,8 @@ mod tests {
             ("SBX_VM_UID_BASE", "999"),
             ("SBX_VM_UID_BASE", "1000"), // its e2fsck uid would be 999
             ("SBX_FSCK_TIMEOUT_S", "0"),
+            ("SBX_MAX_CONCURRENT_FSCK", "0"),
+            ("SBX_MAX_CONCURRENT_FSCK", "65"),
             ("SBX_VM_UID_BASE", "2147480000"),
             ("SBX_VM_USER", "root"),
             ("SBX_VCPU_BUDGET", "0"),
@@ -1284,7 +1293,7 @@ mod tests {
             assert!(c.validate().is_err(), "{k}={v}");
         }
         let mut c = Config::default();
-        c.apply_env("SBX_VM_UID_BASE=1001\nSBX_DEBUG_CONSOLE=1\nSBX_VCPU_BUDGET=64\nSBX_FSCK_TIMEOUT_S=60\n")
+        c.apply_env("SBX_VM_UID_BASE=1001\nSBX_DEBUG_CONSOLE=1\nSBX_VCPU_BUDGET=64\nSBX_FSCK_TIMEOUT_S=60\nSBX_MAX_CONCURRENT_FSCK=2\n")
             .unwrap();
         c.validate().unwrap();
         // The e2fsck uid is disjoint from every VM uid (base + cid, cid >= 3) and never a system uid.
@@ -1292,6 +1301,10 @@ mod tests {
         assert!(c.fsck_uid() < c.vm_uid_base + c.cid_first);
         assert_eq!(c.fsck_timeout_s, 60);
         assert_eq!(Config::default().fsck_timeout_s, 300);
+        assert_eq!(
+            (c.max_concurrent_fsck, Config::default().max_concurrent_fsck),
+            (2, 4)
+        );
         assert!(c.debug_console);
         assert!(Config::default().apply_env("SBX_DEBUG_CONSOLE=maybe").is_err());
     }
