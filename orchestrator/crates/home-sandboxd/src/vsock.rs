@@ -1,7 +1,7 @@
 //! Host side of the guest-agent protocol over Firecracker's hybrid vsock Unix socket.
 
 use sbx_proto::asyncio::{read_msg, vsock_handshake, write_msg};
-use sbx_proto::{Message, AGENT_PORT};
+use sbx_proto::{Message, ProtoError, AGENT_PORT};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -192,7 +192,8 @@ pub async fn exec_simple(uds: &Path, cmd: &[&str], timeout: Duration) -> Result<
             cmd: cmd.iter().map(|a| a.to_string()).collect(),
             env: Default::default(),
             cwd: Some("/".into()),
-            exec_id: None,
+            // The daemon's own work, whatever user the base's image names.
+            root: true,
             ..Default::default()
         };
         write_msg(&mut s, &Message::ExecStart(start))
@@ -221,6 +222,55 @@ pub async fn exec_simple(uds: &Path, cmd: &[&str], timeout: Duration) -> Result<
         .map_err(|_| format!("the guest command took longer than {} s", timeout.as_secs()))?
 }
 
+/// Why the guest did not do what it was asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AskErr {
+    /// A guest agent from before this request.
+    Unsupported,
+    /// The guest's own refusal, in its own words: untrusted.
+    Guest { code: String, message: String },
+    /// It did not take the request, or did not answer, in time.
+    Timeout,
+    /// The request does not fit a frame.
+    TooLarge,
+    /// The connection broke, for this payload-free reason (`proto_err_kind`).
+    Broken(String),
+}
+
+impl From<ProtoError> for AskErr {
+    fn from(e: ProtoError) -> AskErr {
+        AskErr::Broken(crate::api::proto_err_kind(&e))
+    }
+}
+
+/// What an agent that predates a frame's tag answers it with (`serve_conn`'s `bad_frame`).
+fn is_unknown_tag(code: &str, message: &str) -> bool {
+    code == "bad_frame" && message.starts_with("unknown frame tag ")
+}
+
+/// Send one frame of a request.
+pub async fn tell(s: &mut UnixStream, m: &Message, within: Duration) -> Result<(), AskErr> {
+    match tokio::time::timeout(within, write_msg(s, m)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(ProtoError::TooLarge(_))) => Err(AskErr::TooLarge),
+        Ok(Err(e)) => Err(e.into()),
+        Err(_) => Err(AskErr::Timeout),
+    }
+}
+
+/// The guest's next frame; an `Error` one is an error.
+pub async fn hear(s: &mut UnixStream, within: Duration) -> Result<Message, AskErr> {
+    match tokio::time::timeout(within, read_msg(s)).await {
+        Ok(Ok(Message::Error { code, message })) if is_unknown_tag(&code, &message) => {
+            Err(AskErr::Unsupported)
+        }
+        Ok(Ok(Message::Error { code, message })) => Err(AskErr::Guest { code, message }),
+        Ok(Ok(m)) => Ok(m),
+        Ok(Err(e)) => Err(e.into()),
+        Err(_) => Err(AskErr::Timeout),
+    }
+}
+
 /// What an out-of-band exec control request (`ExecSignal`/`ExecKill`/`ExecResize`) came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecControlResult {
@@ -239,7 +289,7 @@ pub enum ExecControlResult {
 }
 
 /// The guest's error code, if it is a plain short code; else `other`. Its message is never used.
-fn agent_code_kind(code: &str) -> String {
+pub(crate) fn agent_code_kind(code: &str) -> String {
     let plain = (1..=32).contains(&code.len())
         && code
             .bytes()
@@ -252,7 +302,7 @@ fn agent_code_kind(code: &str) -> String {
 }
 
 /// A frame's kind, for an answer that makes no sense here (never its contents).
-fn frame_kind(m: &Message) -> &'static str {
+pub(crate) fn frame_kind(m: &Message) -> &'static str {
     match m {
         Message::Ping => "ping",
         Message::Pong => "pong",
@@ -278,6 +328,38 @@ fn frame_kind(m: &Message) -> &'static str {
         Message::ExecKill { .. } => "exec_kill",
         Message::Resize { .. } => "resize",
         Message::ExecResize { .. } => "exec_resize",
+        Message::FsStat(_) => "fs_stat",
+        Message::FsStatOk(_) => "fs_stat_ok",
+        Message::FsList(_) => "fs_list",
+        Message::FsListOk(_) => "fs_list_ok",
+        Message::FsRead(_) => "fs_read",
+        Message::FsReadHead(_) => "fs_read_head",
+        Message::FsChunk(_) => "fs_chunk",
+        Message::FsDone { .. } => "fs_done",
+        Message::FsWriteStart(_) => "fs_write_start",
+        Message::FsWriteReady => "fs_write_ready",
+        Message::FsMkdir(_) => "fs_mkdir",
+        Message::FsMove(_) => "fs_move",
+        Message::FsRemove(_) => "fs_remove",
+        Message::FsRemoved { .. } => "fs_removed",
+        Message::FsWatchStart(_) => "fs_watch_start",
+        Message::FsWatchReady(_) => "fs_watch_ready",
+        Message::FsWatchEvent(_) => "fs_watch_event",
+        Message::ProcStart(_) => "proc_start",
+        Message::ProcInfo(_) => "proc_info",
+        Message::ProcList { .. } => "proc_list",
+        Message::ProcListOk { .. } => "proc_list_ok",
+        Message::ProcStatus { .. } => "proc_status",
+        Message::ProcAttach(_) => "proc_attach",
+        Message::ProcAttachHead(_) => "proc_attach_head",
+        Message::ProcOutput(_) => "proc_output",
+        Message::ProcAttachEnd(_) => "proc_attach_end",
+        Message::ProcTruncated(_) => "proc_truncated",
+        Message::ProcStdin(_) => "proc_stdin",
+        Message::ProcStdinOk { .. } => "proc_stdin_ok",
+        Message::ProcSignal { .. } => "proc_signal",
+        Message::ProcDelete { .. } => "proc_delete",
+        Message::ProcDeleted { .. } => "proc_deleted",
     }
 }
 
@@ -297,9 +379,7 @@ async fn exec_control(uds: &Path, m: Message, reply: Duration) -> ExecControlRes
         Ok(Ok(Message::Error { code, .. })) if code == "not_found" => ExecControlResult::NotFound,
         // An agent that predates tags 21/22 (or 24) answers the frame it cannot decode like this (serve_conn's
         // bad_frame).
-        Ok(Ok(Message::Error { code, message }))
-            if code == "bad_frame" && message.starts_with("unknown frame tag") =>
-        {
+        Ok(Ok(Message::Error { code, message })) if is_unknown_tag(&code, &message) => {
             ExecControlResult::Unsupported
         }
         Ok(Ok(Message::Error { code, .. })) => ExecControlResult::Err(agent_code_kind(&code)),

@@ -6,7 +6,8 @@
 //! symlink names, that any non-destroyed sandbox row booted on (`base_sha256`), that any warm base's manifest was
 //! saved on, or that an operation still in flight pinned ([`PendingPin`]: a rebase, between its pin and its row's
 //! commit); it unlinks only the other regular `<64 hex>.erofs` entries (temporary copies, symlinks and anything else
-//! in `.store` are left alone).
+//! in `.store` are left alone), and then every `<64 hex>.meta.json` (what an image was built from, see
+//! [`crate::base_build`]) whose image is gone.
 //!
 //! `export` shares the sync slots (`SBX_MAX_CONCURRENT_SYNCS`), the pool floor and the sync cap
 //! (`min(disk_gib GiB, SBX_SYNC_MAX_BYTES)` of uncompressed tar). A running sandbox's tar comes from its guest agent
@@ -30,6 +31,7 @@
 //! (M1), so the startup reconcile tells a swap a crash cut before the commit (the old upper is put back) from one
 //! after it.
 
+use crate::auth::{Principal, Selector};
 use crate::config::GIB;
 use crate::db::Row;
 use crate::manager::{
@@ -418,7 +420,7 @@ impl BodyFail {
 }
 
 /// What the guest agent's sync stream sent next.
-enum SyncFrame {
+pub(crate) enum SyncFrame {
     Chunk(Vec<u8>),
     Done(u64),
 }
@@ -433,7 +435,7 @@ enum Raw {
 impl Manager {
     /// `507 insufficient_storage` unless the pool is above its floor (the watchdog agrees and a fresh `statvfs` says
     /// so).
-    async fn check_pool_floor(&self) -> Result<(), Fail> {
+    pub(crate) async fn check_pool_floor(&self) -> Result<(), Fail> {
         let floor = self.cfg.disk_floor_pct;
         let (probe, root) = (self.probe.clone(), self.cfg.pool_root.clone());
         match tokio::time::timeout(
@@ -454,11 +456,12 @@ impl Manager {
         }
     }
 
-    /// Non-destroyed persistent sandboxes by the SHA-256 of the base they are pinned to.
-    fn pins_by_sha(&self) -> Result<BTreeMap<String, Vec<String>>, Fail> {
+    /// Non-destroyed persistent sandboxes `who` sees, by the SHA-256 of the base they are pinned to.
+    fn pins_by_sha(&self, who: &Principal) -> Result<BTreeMap<String, Vec<String>>, Fail> {
         let mut m: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for r in self.db().not_destroyed().map_err(Fail::Internal)? {
-            if let Some(sha) = r.base_sha256.filter(|_| r.persistent) {
+            let shown = r.persistent && who.sees(&r.id, &r.labels);
+            if let Some(sha) = r.base_sha256.filter(|_| shown) {
                 m.entry(sha).or_default().push(r.id);
             }
         }
@@ -466,21 +469,23 @@ impl Manager {
     }
 
     /// `GET /v1/bases`: every installed base as before (`name`, `bytes`, `sha256`) plus the persistent sandboxes
-    /// pinned to it (`pinned_by`), and `pinned_store`: every `.store` entry with its size, the bases that are it
-    /// (`aliases`, by SHA-256) and its pins.
-    pub async fn bases_json(&self) -> Result<Value, Fail> {
-        let pins = self.pins_by_sha()?;
+    /// pinned to it (`pinned_by`) and, for one built from an OCI image, what it was built from (`source`); and
+    /// `pinned_store`: every `.store` entry with its size, the bases that are it (`aliases`, by SHA-256) and its pins.
+    /// The pins name only the sandboxes `who` sees.
+    pub async fn bases_json(&self, who: &Principal) -> Result<Value, Fail> {
+        let pins = self.pins_by_sha(who)?;
         let mut aliases: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut bases = vec![];
         for (name, path, bytes) in storage::list_bases(&self.cfg) {
             let sha = self.base_sha256(&path).await?;
             aliases.entry(sha.clone()).or_default().push(name.clone());
-            bases.push(json!({
+            let entry = json!({
                 "name": name,
                 "bytes": bytes,
                 "sha256": sha,
                 "pinned_by": pins.get(&sha).cloned().unwrap_or_default(),
-            }));
+            });
+            bases.push(with_source(&self.cfg, &sha, entry));
         }
         let cfg = self.cfg.clone();
         let store = tokio::task::spawn_blocking(move || store_entries(&cfg))
@@ -490,12 +495,13 @@ impl Manager {
         let pinned_store: Vec<Value> = store
             .into_iter()
             .map(|(sha, size)| {
-                json!({
+                let entry = json!({
                     "sha256": sha,
                     "size_bytes": size,
                     "aliases": aliases.get(&sha).cloned().unwrap_or_default(),
                     "pinned_by": pins.get(&sha).cloned().unwrap_or_default(),
-                })
+                });
+                with_source(&self.cfg, &sha, entry)
             })
             .collect();
         Ok(json!({"bases": bases, "pinned_store": pinned_store}))
@@ -582,7 +588,8 @@ impl Manager {
                     Err(e) => return Err(format!("{}: {e}", p.display())),
                 }
             }
-            if !removed.is_empty() {
+            let swept = crate::base_build::sweep_meta(&cfg)?;
+            if swept || !removed.is_empty() {
                 fsync_dir(&dir)?;
             }
             Ok::<_, String>((removed, freed, kept))
@@ -601,8 +608,13 @@ impl Manager {
 
     /// `POST /v1/sandboxes/{id}/export`: the body of a `tar.zst` of `/workspace` (or `path` inside it) of a running
     /// or stopped sandbox (see the module docs). Errors found before the first byte are statuses; later ones cut the
-    /// body.
-    pub async fn export(self: &Arc<Self>, id: &str, path: Option<&str>) -> Result<ExportBody, Fail> {
+    /// body. `sel`: the caller's label selector ([`Self::within`]), asked again after every wait before the first read.
+    pub async fn export(
+        self: &Arc<Self>,
+        id: &str,
+        path: Option<&str>,
+        sel: Option<&Selector>,
+    ) -> Result<ExportBody, Fail> {
         let rel = upperfs::rel_components(path).map_err(|m| coded(400, ERR_INVALID_INPUT, m))?;
         let row = self.get(id)?;
         if !matches!(row.state.as_str(), "running" | "stopped") {
@@ -622,10 +634,11 @@ impl Manager {
                 .map(|c| String::from_utf8_lossy(c).into_owned())
                 .collect::<Vec<_>>()
                 .join("/");
+            Self::within(sel, &self.get(id)?)?;
             self.export_running(id, (!joined.is_empty()).then_some(joined), cap, permit)
                 .await
         } else {
-            self.export_stopped(id, rel, cap, permit).await
+            self.export_stopped(id, rel, cap, permit, sel).await
         }
     }
 
@@ -737,11 +750,13 @@ impl Manager {
         rel: Vec<Vec<u8>>,
         cap: u64,
         permit: OwnedSemaphorePermit,
+        sel: Option<&Selector>,
     ) -> Result<ExportBody, Fail> {
         // The whole export, from the lock on, is over by `deadline` (P2-4).
         let deadline = Instant::now() + Duration::from_secs(self.cfg.sync_timeout_s);
-        let guard = self.lock_for(id).lock_owned().await;
+        let guard = self.lock_sandbox(id).await;
         let row = self.get(id)?;
+        Self::within(sel, &row)?;
         if row.state != "stopped" {
             return Err(not_exportable(&row));
         }
@@ -844,8 +859,14 @@ impl Manager {
     }
 
     /// `POST /v1/sandboxes/{id}/rebase` (see the module docs). Runs in its own task: the locks it holds and a swap
-    /// in progress never depend on the client staying.
-    pub async fn rebase(self: &Arc<Self>, id: &str, target: &str, mode: RebaseMode) -> Result<Rebased, Fail> {
+    /// in progress never depend on the client staying. `sel`: the caller's label selector ([`Self::within`]).
+    pub async fn rebase(
+        self: &Arc<Self>,
+        id: &str,
+        target: &str,
+        mode: RebaseMode,
+        sel: Option<&Selector>,
+    ) -> Result<Rebased, Fail> {
         if !storage::valid_image(target) {
             return Err(coded(
                 400,
@@ -854,8 +875,8 @@ impl Manager {
             ));
         }
         self.get(id)?; // unknown ids never get a lock entry
-        let (me, id, target) = (self.clone(), id.to_string(), target.to_string());
-        tokio::spawn(async move { me.rebase_locked(&id, &target, mode).await })
+        let (me, id, target, sel) = (self.clone(), id.to_string(), target.to_string(), sel.cloned());
+        tokio::spawn(async move { me.rebase_locked(&id, &target, mode, sel.as_ref()).await })
             .await
             .map_err(|e| Fail::Internal(e.to_string()))?
     }
@@ -879,11 +900,13 @@ impl Manager {
         id: &str,
         target: &str,
         mode: RebaseMode,
+        sel: Option<&Selector>,
     ) -> Result<Rebased, Fail> {
         // The copy is over by the deadline, however large or crafted the tree (P2-5).
         let deadline = Instant::now() + Duration::from_secs(self.cfg.sync_timeout_s);
-        let _sandbox = self.lock_for(id).lock_owned().await;
+        let _sandbox = self.lock_sandbox(id).await;
         let row = self.get(id)?;
+        Self::within(sel, &row)?;
         if !row.persistent {
             return Err(coded(
                 409,
@@ -905,6 +928,9 @@ impl Manager {
                 format!("base {target} is not installed"),
             ));
         }
+        // The kept files may hold sign-ins where the base left behind has them, and the target's record knows nothing of
+        // those: they stay on the sandbox's row. Not known, nothing is changed.
+        let carried = self.carried_past(&row).await?;
         // `base_lock` only for the pin and its registration: the GC keeps a pending pin, so nothing else on the host
         // waits for the repair, copy or format below.
         let (sha, _pending) = {
@@ -921,7 +947,7 @@ impl Manager {
                 let _bases = self.base_lock.clone().lock_owned().await;
                 if !self
                     .db()
-                    .rebase(id, target, &sha, false, None)
+                    .rebase(id, target, &sha, &carried, false, None)
                     .map_err(Fail::Internal)?
                 {
                     return Err(Fail::Conflict(format!("sandbox {id} changed during the rebase")));
@@ -930,9 +956,17 @@ impl Manager {
             RebaseMode::WorkspaceOnly => {
                 self.check_pool_floor().await?;
                 let (me, sid, tgt, s) = (self.clone(), id.to_string(), target.to_string(), sha.clone());
-                tokio::task::spawn_blocking(move || me.rebase_workspace(&sid, &row, &tgt, &s, deadline))
-                    .await
-                    .map_err(|e| Fail::Internal(e.to_string()))??;
+                let to = (tgt, s, carried);
+                tokio::task::spawn_blocking(move || {
+                    me.rebase_workspace(
+                        &sid,
+                        &row,
+                        (to.0.as_str(), to.1.as_str(), to.2.as_str()),
+                        deadline,
+                    )
+                })
+                .await
+                .map_err(|e| Fail::Internal(e.to_string()))??;
             }
         }
         eprintln!(
@@ -948,14 +982,42 @@ impl Manager {
         })
     }
 
+    /// The file of the very base `sha`, never just the one that has its `name` now: the store's, which is named by its
+    /// hash, else the installed one while it is the very same image.
+    pub(crate) async fn base_file_of(&self, sha: &str, name: &str) -> Result<Option<PathBuf>, Fail> {
+        if let Some(p) = storage::store_base_path(&self.cfg, sha) {
+            return Ok(Some(p));
+        }
+        match storage::base_path(&self.cfg, name) {
+            Some(p) if self.base_sha256(&p).await? == sha => Ok(Some(p)),
+            _ => Ok(None),
+        }
+    }
+
+    /// What `row`'s files carry once it leaves its base, as its row keeps it: what they carried already, and what that
+    /// base has on record; `409` when that is not known.
+    async fn carried_past(&self, row: &Row) -> Result<String, Fail> {
+        use crate::base_build::{carried_from_row, carried_to_row, scrub_targets_of, union};
+        let refused = |e: String| Fail::Conflict(format!("sandbox {} cannot be rebased: {e}", row.id));
+        let sha = row
+            .base_sha256
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| refused("the base it is on was never recorded".into()))?;
+        let file = self.base_file_of(sha, row.base_image()).await?;
+        let old = carried_from_row(&row.scrub_targets).map_err(refused)?;
+        let left = scrub_targets_of(&self.cfg, sha, file.as_deref()).map_err(refused)?;
+        union(old, left).and_then(|t| carried_to_row(&t)).map_err(refused)
+    }
+
     /// The blocking part of a `workspace_only` rebase, under the caller's sandbox lock and with `sha` a pending pin:
-    /// copy, format, check (by `deadline`), swap, commit (under [`Self::base_lock`]).
+    /// copy, format, check (by `deadline`), swap, commit (under [`Self::base_lock`]). `to`: the target base, its `sha`,
+    /// and the row's new `scrub_targets`.
     fn rebase_workspace(
         &self,
         id: &str,
         row: &Row,
-        target: &str,
-        sha: &str,
+        (target, sha, carried): (&str, &str, &str),
         deadline: Instant,
     ) -> Result<(), Fail> {
         let cfg = &self.cfg;
@@ -1175,7 +1237,7 @@ impl Manager {
         let committed = {
             // The row's commit under `base_lock` (P2-5: only this, not the I/O above; a blocking thread may wait).
             let _bases = self.base_lock.blocking_lock();
-            self.db().rebase(id, target, sha, true, alloc)
+            self.db().rebase(id, target, sha, carried, true, alloc)
         };
         match committed {
             Ok(true) => {}
@@ -1200,6 +1262,14 @@ impl Manager {
         );
         Ok(())
     }
+}
+
+/// `entry` with what image `sha` was built from (`source`), when that is on record.
+fn with_source(cfg: &crate::config::Config, sha: &str, mut entry: Value) -> Value {
+    if let Some(s) = crate::base_build::source_of(cfg, sha) {
+        entry["source"] = json!(s);
+    }
+    entry
 }
 
 fn not_exportable(row: &Row) -> Fail {
@@ -1274,7 +1344,7 @@ fn repaired_clone(
 }
 
 /// The next frame of a guest sync stream, within the idle and total timeouts.
-async fn next_sync_frame(
+pub(crate) async fn next_sync_frame(
     conn: &mut tokio::net::UnixStream,
     idle: Duration,
     total: Instant,

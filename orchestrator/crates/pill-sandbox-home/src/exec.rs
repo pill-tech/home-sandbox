@@ -1,11 +1,12 @@
 //! `exec -- <id> <cmd...>` over home-sandboxd's WebSocket (`GET /v1/sandboxes/{id}/exec/ws`): stdin streams in as it
-//! arrives (binary messages, then `{"type":"eof"}`), stdout and stderr stream out unchanged (binary messages tagged 1
-//! and 2), SIGINT / SIGTERM / SIGHUP / SIGQUIT are passed on to the command's process group, and the call exits with
-//! the command's own code. The command runs in `/workspace` (what `sync` copies back), made first if missing; a
-//! process it starts with `setsid` outlives the call (the guest kills only the command's own group when the call
-//! ends). Past its time it is killed and the call exits 124. Anything that fails before the command starts is one
-//! JSON error on stdout and exit 1. A session lost after the command started still exits 1 with that JSON error, on a
-//! line of its own after whatever output came first, and, once there was output, the same reason on stderr.
+//! arrives (binary messages, then `{"type":"eof"}`, which goes with the start frame when the input is already at its
+//! end), stdout and stderr stream out unchanged (binary messages tagged 1 and 2), SIGINT / SIGTERM / SIGHUP / SIGQUIT
+//! are passed on to the command's process group, and the call exits with the command's own code. The command runs in
+//! `/workspace` (what `sync` copies back), made first if missing; a process it starts with `setsid` outlives the call
+//! (the guest kills only the command's own group when the call ends). Past its time it is killed and the call exits
+//! 124. Anything that fails before the command starts is one JSON error on stdout and exit 1. A session lost after the
+//! command started still exits 1 with that JSON error, on a line of its own after whatever output came first, and, once
+//! there was output, the same reason on stderr.
 //!
 //! Signals out of band: home-sandboxd names the exec first (`{"type":"started","exec_id":"ex_..."}`), and from then
 //! on a caught signal (and the SIGKILL past the deadline) goes as `POST /v1/sandboxes/{id}/exec/{exec_id}/signal` on a
@@ -189,6 +190,10 @@ const LAST_WRITES: Duration = Duration::from_millis(100);
 /// meantime waits for the next turn.
 const TURN_WAIT: Duration = Duration::from_millis(40);
 
+/// How long the start frame waits to learn whether stdin is already at its end. The reader thread has had the connect
+/// and the handshake to find out; this covers a loopback one that was quicker than the thread.
+const FIRST_STDIN_WAIT: Duration = Duration::from_millis(5);
+
 /// The most stdin chunks (64 KiB each) one turn sends before it reads: the command's output is read between them even
 /// while the socket keeps taking stdin.
 const STDIN_PER_TURN: usize = 4;
@@ -196,13 +201,16 @@ const STDIN_PER_TURN: usize = 4;
 /// The most messages one turn reads before it goes back to stdin.
 const READS_PER_TURN: usize = 64;
 
-/// How long one out-of-band signal request may take (each of its writes and reads; the connect has its own 350 ms).
+/// How long one out-of-band signal request may take (each of its writes and reads, and its connect: see
+/// `Api::connect_within`).
 const OOB_SIGNAL_WAIT: Duration = Duration::from_secs(5);
 
 /// The same for the SIGKILL past the deadline, sent from the session loop itself. Like `OOB_SIGNAL_WAIT` it bounds each
-/// I/O step of the request (`Api::call`: the request's write, then each read of the answer), not the whole of it, and
-/// the connect adds up to `CONNECT_TIMEOUT` (350 ms) per address: the exit 124 waits on it a little over this at worst
-/// (a hostname's DNS lookup, never bounded by `Api`, aside).
+/// I/O step of the request (`Api::call`: the connect to each address, the request's write, then each read of the
+/// answer), not the whole of it. The connect takes at most the connect timeout (350 ms, or what
+/// `PILL_SANDBOX_HOME_CONNECT_MS` gives) and never more than this, and its time comes off the later steps': the exit 124
+/// waits on it a little over this at worst (a hostname's second address and its DNS lookup, never bounded by `Api`,
+/// aside).
 const OOB_KILL_WAIT: Duration = Duration::from_secs(1);
 
 /// Signals waiting for the out-of-band thread at most.
@@ -435,6 +443,29 @@ fn closed_by_server(frame: Option<tungstenite::protocol::CloseFrame>) -> String 
 
 pub fn exec(api: &Api, env: &Env, id: &str, cmd: &[String], io: &mut Io<'_>) -> Result<i32, Fail> {
     let deadline = Instant::now() + env.command;
+    // stdin on its own thread, whatever arrives going on at once. It starts before the connect: an input already at its
+    // end is then known to be by the time the start frame is written (see below).
+    let (tx, rx) = mpsc::sync_channel::<Option<Vec<u8>>>(8);
+    if let Some(mut input) = io.stdin.take() {
+        std::thread::spawn(move || {
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                match input.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx.send(Some(buf[..n].to_vec())).is_err() {
+                            return;
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            let _ = tx.send(None);
+        });
+    } else {
+        drop(tx); // no input: a disconnected channel reads as EOF
+    }
     let stream = api.connect()?;
     let (host, port) = api.host_port();
     let host = if host.contains(':') {
@@ -499,41 +530,34 @@ pub fn exec(api: &Api, env: &Env, id: &str, cmd: &[String], io: &mut Io<'_>) -> 
             )),
         }
     };
-    let start = json!({ "cmd": wrapped(cmd), "env": {} });
-    // Some of what was sent waits in tungstenite's buffer: no more stdin goes until the socket took it.
-    let mut backlog = !sent(ws.send(Message::Text(start.to_string().into())))?;
-    ws.get_mut()
-        .set_nonblocking(true)
-        .map_err(|e| Fail::new(1, "exec_failed", e.to_string()))?;
-    // stdin on its own thread: whatever arrives goes on at once.
-    let (tx, rx) = mpsc::sync_channel::<Option<Vec<u8>>>(8);
-    match io.stdin.take() {
-        Some(mut input) => {
-            std::thread::spawn(move || {
-                let mut buf = vec![0u8; 64 * 1024];
-                loop {
-                    match input.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            if tx.send(Some(buf[..n].to_vec())).is_err() {
-                                return;
-                            }
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                        Err(_) => break,
-                    }
-                }
-                let _ = tx.send(None);
-            });
-        }
-        None => {
-            let _ = tx.send(None);
-        }
-    }
+    // Before the start frame, so a signal caught from here on is always passed on (the loop below sends it).
     if io.signals {
         catch_signals();
     }
+    // An input already at its end (`/dev/null`, a closed pipe) goes with the start frame, in one write: a fast command
+    // is over within a round trip, and home-sandboxd closes the socket behind its output and exit frames. An EOF frame
+    // that arrives after that close is answered with a reset, which throws away whatever of them is still on its way
+    // (over a WAN, anything past the first congestion window). A first chunk that is already there goes from the loop,
+    // ahead of the rest.
+    let mut first_stdin: Option<Vec<u8>> = None;
     let mut stdin_open = true;
+    match rx.recv_timeout(FIRST_STDIN_WAIT.min(deadline.saturating_duration_since(Instant::now()))) {
+        Ok(Some(b)) => first_stdin = Some(b),
+        Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => stdin_open = false,
+        Err(mpsc::RecvTimeoutError::Timeout) => {}
+    }
+    let start = json!({ "cmd": wrapped(cmd), "env": {} });
+    // `write` only queues a frame (up to tungstenite's 128 KiB write buffer; a longer one is partly written at once, the
+    // rest kept queued either way), so the one flush sends both.
+    sent(ws.write(Message::Text(start.to_string().into())))?;
+    if !stdin_open {
+        sent(ws.write(Message::Text(json!({"type": "eof"}).to_string().into())))?;
+    }
+    // Some of what was sent waits in tungstenite's buffer: no more stdin goes until the socket took it.
+    let mut backlog = !sent(ws.flush())?;
+    ws.get_mut()
+        .set_nonblocking(true)
+        .map_err(|e| Fail::new(1, "exec_failed", e.to_string()))?;
     let mut wrote = false;
     // The exec's id from home-sandboxd's `started` frame (none from a daemon without out-of-band signals), and the
     // out-of-band signal thread, started with it. Dropped with the call, which ends the thread.
@@ -586,7 +610,11 @@ pub fn exec(api: &Api, env: &Env, id: &str, cmd: &[String], io: &mut Io<'_>) -> 
                 more_stdin = true;
                 break;
             }
-            let r = match rx.try_recv() {
+            let next = match first_stdin.take() {
+                Some(b) => Ok(Some(b)),
+                None => rx.try_recv(),
+            };
+            let r = match next {
                 Ok(Some(b)) => {
                     chunks += 1;
                     sent(ws.send(Message::Binary(b.into())))

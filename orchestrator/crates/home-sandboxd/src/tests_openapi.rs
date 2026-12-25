@@ -9,11 +9,14 @@
 //!   every daemon module, by a small scanner, no regex) is in the `ErrorCode` enum, and every enum member is emitted
 //!   somewhere. A module added to `src/` without being added to the scanned sources fails the build of this proof.
 //! - Live round trips against the mock backend: `GET /v1/health`, `GET /v1/sandboxes/count`, `POST /v1/sandboxes`,
-//!   `PATCH /v1/sandboxes/{id}`, `GET /v1/bases`, `DELETE /v1/bases/gc` and `POST /v1/sandboxes/{id}/rebase` answer
-//!   JSON that validates against the YAML's schemas (a hand-written validator: types, `required`, `enum` / `const`,
-//!   `additionalProperties: false`), and `POST /v1/sandboxes/{id}/export` its documented headers.
+//!   `POST /v1/sandboxes/bulk-kill`, `PATCH /v1/sandboxes/{id}`, `GET /v1/bases`, `DELETE /v1/bases/gc` and
+//!   `POST /v1/sandboxes/{id}/rebase` answer JSON that validates against the YAML's schemas (a hand-written validator:
+//!   types, `required`, `enum` / `const`, `additionalProperties: false`), and `POST /v1/sandboxes/{id}/export` and
+//!   `GET /metrics` their documented headers. The endpoint routes likewise, against a daemon with a certificate:
+//!   `POST /v1/sandboxes/{id}/endpoints` and `DELETE /v1/sandboxes/{id}/endpoints/{port}`.
 
-use crate::api::ROUTES;
+use crate::api::{access, Access, ROUTES};
+use crate::auth::Scope;
 use crate::tests::*;
 use axum::http::StatusCode;
 use serde_json::{json, Value};
@@ -28,6 +31,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("api.rs", include_str!("api.rs")),
     ("manager.rs", include_str!("manager.rs")),
     ("bases.rs", include_str!("bases.rs")),
+    ("base_build.rs", include_str!("base_build.rs")),
     ("endpoint.rs", include_str!("endpoint.rs")),
     ("db.rs", include_str!("db.rs")),
     ("upperfs.rs", include_str!("upperfs.rs")),
@@ -38,13 +42,20 @@ const SOURCES: &[(&str, &str)] = &[
     ("autosize.rs", include_str!("autosize.rs")),
     ("backend.rs", include_str!("backend.rs")),
     ("balloon.rs", include_str!("balloon.rs")),
+    ("cgroup.rs", include_str!("cgroup.rs")),
     ("config.rs", include_str!("config.rs")),
+    ("confinement.rs", include_str!("confinement.rs")),
     ("net.rs", include_str!("net.rs")),
     ("shutdown.rs", include_str!("shutdown.rs")),
+    ("spawn.rs", include_str!("spawn.rs")),
     ("trash.rs", include_str!("trash.rs")),
     ("vsock.rs", include_str!("vsock.rs")),
+    ("guest.rs", include_str!("guest.rs")),
+    ("files.rs", include_str!("files.rs")),
+    ("procs.rs", include_str!("procs.rs")),
     ("lib.rs", include_str!("lib.rs")),
     ("main.rs", include_str!("main.rs")),
+    ("metrics.rs", include_str!("metrics.rs")),
 ];
 
 /// M6: the error-code scan covers every `src/*.rs` of the daemon (test modules aside): a new module that could emit
@@ -72,7 +83,7 @@ const HTTP_METHODS: &[&str] = &[
     "get", "put", "post", "delete", "options", "head", "patch", "trace",
 ];
 
-fn doc() -> Value {
+pub(crate) fn doc() -> Value {
     serde_norway::from_str(OPENAPI_YAML).expect("api/openapi.yaml parses")
 }
 
@@ -95,8 +106,13 @@ fn source_routes() -> BTreeSet<(String, String)> {
     let src = non_test(SOURCES[0].1);
     let mut out = BTreeSet::new();
     let mut rest = src;
-    while let Some(i) = rest.find(".route(\"") {
-        rest = &rest[i + ".route(\"".len()..];
+    while let Some(i) = rest.find(".route(") {
+        // rustfmt puts a long call's path on a line of its own. Not a literal: a comment about `.route(...)`.
+        rest = rest[i + ".route(".len()..].trim_start();
+        let Some(literal) = rest.strip_prefix('"') else {
+            continue;
+        };
+        rest = literal;
         let end = rest.find('"').expect("closed path literal");
         let path = rest[..end].to_string();
         // The method router: up to the parenthesis closing `.route(`.
@@ -236,8 +252,34 @@ fn openapi_document_is_well_formed() {
             );
             assert!(op.get("security").is_none(), "{m} {path}: security override");
             assert!(op["operationId"].is_string(), "{m} {path}: operationId");
+            // Who may call it, exactly as the daemon decides it, and the two refusals every route has.
+            let scope = match access(&m.to_ascii_uppercase(), path) {
+                Some(Access::Root) => "root",
+                Some(Access::Scoped(s, _)) => s.as_str(),
+                None => panic!("{m} {path}: api::access does not know it"),
+            };
+            assert_eq!(op["x-required-scope"], scope, "{m} {path}: x-required-scope");
+            for (status, name) in [("401", "Unauthorized"), ("403", "Forbidden")] {
+                assert_eq!(
+                    op["responses"][status]["$ref"],
+                    format!("#/components/responses/{name}"),
+                    "{m} {path}: {status}"
+                );
+            }
         }
     }
+}
+
+/// The documented bounds of `disk_gib` are the daemon's own.
+#[test]
+fn openapi_disk_bounds_are_the_daemons() {
+    let d = doc();
+    let disk = &d["components"]["schemas"]["CreateRequest"]["properties"]["disk_gib"];
+    let (lo, hi, _) = crate::config::DISK_GIB;
+    assert_eq!(
+        (disk["minimum"].as_u64(), disk["maximum"].as_u64()),
+        (Some(lo.into()), Some(hi.into()))
+    );
 }
 
 #[test]
@@ -286,7 +328,9 @@ async fn answer(e: &Env, method: &str, path: &str) -> Answer {
 fn concrete(path: &str) -> String {
     path.replace("{id}", "sbx_00000000000000a1")
         .replace("{exec_id}", "ex_0")
+        .replace("{proc_id}", "proc_0")
         .replace("{name}", "no-such-warm-base")
+        .replace("{port}", "8931")
 }
 
 #[tokio::test]
@@ -577,7 +621,14 @@ fn operation<'a>(d: &'a Value, method: &str, path: &str) -> &'a Value {
 }
 
 /// Asserts `v`, answered with `status` by `method path`, matches that response's documented JSON schema.
-fn check_response(d: &Value, method: &str, path: &str, status: StatusCode, v: &Value, relax: &[&str]) {
+pub(crate) fn check_response(
+    d: &Value,
+    method: &str,
+    path: &str,
+    status: StatusCode,
+    v: &Value,
+    relax: &[&str],
+) {
     let resp = resolve(d, &operation(d, method, path)["responses"][status.as_str()]);
     let schema = &resp["content"]["application/json"]["schema"];
     assert!(
@@ -593,8 +644,18 @@ fn check_response(d: &Value, method: &str, path: &str, status: StatusCode, v: &V
     );
 }
 
+/// Asserts `v` is an event the SSE stream `GET path` documents.
+pub(crate) fn check_event(d: &Value, path: &str, v: &Value) {
+    let schema =
+        &operation(d, "GET", path)["responses"]["200"]["content"]["text/event-stream"]["x-event-schema"];
+    assert!(schema.is_object(), "{path}: no event schema");
+    let mut errs = vec![];
+    validate(d, schema, v, "$", &[], &mut errs);
+    assert!(errs.is_empty(), "{path} event {v}: {errs:?}");
+}
+
 /// Asserts the request body `v` is valid for `method path` (the tests send what the contract allows).
-fn check_request(d: &Value, method: &str, path: &str, v: &Value) {
+pub(crate) fn check_request(d: &Value, method: &str, path: &str, v: &Value) {
     let schema = &operation(d, method, path)["requestBody"]["content"]["application/json"]["schema"];
     let mut errs = vec![];
     validate(d, schema, v, "$", &[], &mut errs);
@@ -609,6 +670,14 @@ async fn live_responses_match_the_openapi_schemas() {
     let (s, v) = call(&e.app, "GET", "/v1/health", None).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     check_response(&d, "GET", "/v1/health", s, &v, &[]);
+    // The mock backend confines nothing, and says so.
+    assert_eq!(
+        v["confinement"],
+        json!({"landlock": "off", "landlock_abi": null, "cgroup_v2": "off"})
+    );
+    let mut on = v.clone();
+    on["confinement"] = json!({"landlock": "enforced", "landlock_abi": 4, "cgroup_v2": "unavailable"});
+    check_response(&d, "GET", "/v1/health", s, &on, &[]);
 
     // A named, labelled ephemeral sandbox.
     let req = json!({"image": "smoke-docker", "thread": "thr_contract", "vcpu": 1, "mem_mib": 512, "disk_gib": 4,
@@ -645,6 +714,45 @@ async fn live_responses_match_the_openapi_schemas() {
     assert_eq!(s, StatusCode::OK, "{v}");
     check_response(&d, "GET", "/v1/sandboxes", s, &v, &[]);
     assert_eq!(v["sandboxes"].as_array().map(Vec::len), Some(1), "{v}");
+
+    // A bulk kill: a preview, then with one sandbox in each list it can be in.
+    let bulk = "/v1/sandboxes/bulk-kill";
+    let mut ids = vec![];
+    for i in 0..2 {
+        let req = json!({"image": "smoke-docker", "vcpu": 1, "mem_mib": 512, "disk_gib": 4, "labels": {"env": "dev"},
+            "name": format!("bulk-{i}")});
+        let (s, v) = call(&e.app, "POST", "/v1/sandboxes", Some(req)).await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+        ids.push(v["id"].as_str().unwrap().to_string());
+        wait_state(&e, &ids[i], "running").await;
+    }
+    let busy = e.mgr.hold_lock(&ids[1]).await;
+    for (dry_run, counts) in [(true, [0, 2, 1, 0]), (false, [1, 0, 1, 1])] {
+        let req =
+            json!({"labels": {"env": "dev"}, "states": ["running"], "dry_run": dry_run, "force": false});
+        check_request(&d, "POST", bulk, &req);
+        let (s, v) = call(&e.app, "POST", bulk, Some(req)).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        check_response(&d, "POST", bulk, s, &v, &[]);
+        let got = ["killed", "would_kill", "skipped", "failed"].map(|k| v[k].as_array().unwrap().len());
+        assert_eq!(got, counts, "{v}");
+    }
+    drop(busy);
+    let (s, v) = call(&e.app, "POST", bulk, None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    check_response(&d, "POST", bulk, s, &v, &[]);
+    let (s, v) = call(&e.app, "DELETE", &format!("/v1/sandboxes/{}", ids[1]), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    // The scrape (text, not JSON): its media type and headers.
+    let auth = format!("Bearer {TOKEN}");
+    let (s, _, h) = call_raw(&e.app, "GET", "/metrics", None, Some(&auth)).await;
+    assert_eq!(s, StatusCode::OK);
+    let ok = &operation(&d, "GET", "/metrics")["responses"]["200"];
+    let media = h["content-type"].to_str().unwrap();
+    assert!(ok["content"][media].is_object(), "{media}");
+    assert_eq!(ok["headers"]["Cache-Control"]["schema"]["const"], "no-store");
+    assert_eq!(h["cache-control"], "no-store");
 
     // The error shape: a persistent sandbox's DELETE without `force`.
     let (s, v) = call(&e.app, "DELETE", "/v1/sandboxes/contract-b", None).await;
@@ -723,4 +831,130 @@ async fn live_responses_match_the_openapi_schemas() {
     let pinned = e.mgr.get(&id).unwrap().base_sha256.unwrap();
     assert!(!v["removed"].as_array().unwrap().contains(&json!(pinned)), "{v}");
     assert!(store.join(format!("{pinned}.erofs")).is_file());
+}
+
+/// Opening and revoking an endpoint (private and public), and the revocation's errors.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_endpoint_responses_match_the_openapi_schemas() {
+    const OPEN: &str = "/v1/sandboxes/{id}/endpoints";
+    const REVOKE: &str = "/v1/sandboxes/{id}/endpoints/{port}";
+    let d = doc();
+    let ep = crate::tests_p4::ep_env();
+    let e = &ep.e;
+    let req = json!({"image": "smoke-docker", "thread": "t", "vcpu": 1, "mem_mib": 512, "disk_gib": 4, "inbound": "open"});
+    check_request(&d, "POST", "/v1/sandboxes", &req);
+    let (s, v) = call(&e.app, "POST", "/v1/sandboxes", Some(req)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let id = v["id"].as_str().unwrap().to_string();
+    wait_state(e, &id, "running").await;
+    for public in [false, true] {
+        let req = json!({"port": 8931, "public": public});
+        check_request(&d, "POST", OPEN, &req);
+        let (s, v) = call(
+            &e.app,
+            "POST",
+            &format!("/v1/sandboxes/{id}/endpoints"),
+            Some(req),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        check_response(&d, "POST", OPEN, s, &v, &[]);
+        for was_open in [true, false] {
+            let uri = format!("/v1/sandboxes/{id}/endpoints/8931?public={public}");
+            let (s, v) = call(&e.app, "DELETE", &uri, None).await;
+            assert_eq!(
+                (s, v["was_open"].as_bool()),
+                (StatusCode::OK, Some(was_open)),
+                "{v}"
+            );
+            check_response(&d, "DELETE", REVOKE, s, &v, &[]);
+        }
+    }
+    for (uri, want) in [
+        (format!("/v1/sandboxes/{id}/endpoints/0"), StatusCode::BAD_REQUEST),
+        (
+            "/v1/sandboxes/sbx_00000000000000a1/endpoints/8931".to_string(),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let (s, v) = call(&e.app, "DELETE", &uri, None).await;
+        assert_eq!(s, want, "{v}");
+        check_response(&d, "DELETE", REVOKE, s, &v, &[]);
+    }
+    let (s, b, _) = call_raw(
+        &e.app,
+        "DELETE",
+        &format!("/v1/sandboxes/{id}/endpoints/8931"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    check_response(&d, "DELETE", REVOKE, s, &serde_json::from_slice(&b).unwrap(), &[]);
+    // The contract itself: an `expires_at` is a whole number from 1, `lifetime` is required, `revoked` is `true`.
+    let schemas = &d["components"]["schemas"];
+    let errs = |name: &str, v: Value| {
+        let mut errs = vec![];
+        validate(&d, &schemas[name], &v, "$", &[], &mut errs);
+        errs.len()
+    };
+    let opened = json!({"url": "https://h/", "port": 1, "public": true, "private": false, "lifetime": "until_stopped"});
+    assert_eq!(errs("Endpoint", opened.clone()), 0);
+    for (k, v, bad) in [
+        ("expires_at", json!(1_800_000_000), 0),
+        ("expires_at", json!("soon"), 1),
+        ("lifetime", json!("forever"), 1),
+        ("other", json!(1), 1),
+    ] {
+        let mut o = opened.clone();
+        o[k] = v;
+        assert_eq!(errs("Endpoint", o.clone()), bad, "{o}");
+    }
+    assert_eq!(schemas["Endpoint"]["properties"]["expires_at"]["minimum"], 1);
+    let revoked = json!({"port": 1, "public": true, "revoked": false, "was_open": true});
+    assert_eq!(errs("EndpointRevoked", revoked), 1);
+}
+
+#[tokio::test]
+async fn token_responses_match_the_openapi_schemas() {
+    let d = doc();
+    let e = env();
+    let scopes: Vec<&str> = Scope::ALL.iter().map(|s| s.as_str()).collect();
+    assert_eq!(d["components"]["schemas"]["TokenScope"]["enum"], json!(scopes));
+
+    let mut made = vec![];
+    for req in [
+        json!({"name": "all", "scopes": scopes, "never_expires": true}),
+        json!({"name": "ci", "scopes": ["read"], "label_selector": {"env": "ci"}, "ttl_s": 600}),
+        json!({"name": "nulls", "scopes": ["read"], "sandbox_id": null, "label_selector": null, "ttl_s": null}),
+    ] {
+        check_request(&d, "POST", "/v1/tokens", &req);
+        let (s, v) = call(&e.app, "POST", "/v1/tokens", Some(req)).await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+        check_response(&d, "POST", "/v1/tokens", s, &v, &[]);
+        made.push(v);
+    }
+    let id = made[1]["id"].as_str().unwrap();
+    let auth = format!("Bearer {}", made[1]["token"].as_str().unwrap());
+    let (s, b, _) = call_raw(&e.app, "GET", "/v1/sandboxes/count", None, Some(&auth)).await;
+    assert_eq!(s, StatusCode::OK);
+    let v = serde_json::from_slice(&b).unwrap();
+    check_response(&d, "GET", "/v1/sandboxes/count", s, &v, &[]);
+    // The error shape of a refusal.
+    let (s, b, _) = call_raw(&e.app, "GET", "/v1/tokens", None, Some(&auth)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let v = serde_json::from_slice(&b).unwrap();
+    check_response(&d, "GET", "/v1/tokens", s, &v, &[]);
+
+    for _ in 0..2 {
+        let (s, v) = call(&e.app, "DELETE", &format!("/v1/tokens/{id}"), None).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        check_response(&d, "DELETE", "/v1/tokens/{id}", s, &v, &[]);
+    }
+    for (q, n) in [("", 2), ("?include_revoked=true", 3)] {
+        let (s, v) = call(&e.app, "GET", &format!("/v1/tokens{q}"), None).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        check_response(&d, "GET", "/v1/tokens", s, &v, &[]);
+        assert_eq!(v["tokens"].as_array().map(Vec::len), Some(n), "{v}");
+    }
 }

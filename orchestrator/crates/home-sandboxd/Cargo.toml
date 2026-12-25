@@ -10,7 +10,7 @@ publish.workspace = true
 [dependencies]
 sbx-proto = { path = "../sbx-proto", features = ["tokio"] }
 sbx-snapstore = { path = "../sbx-snapstore" }
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "query", "tokio", "ws"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "process", "signal", "sync", "fs"] }
 tokio-stream = "0.1"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
@@ -38,6 +38,8 @@ zstd = { version = "0.13", default-features = false }
 sbx-guest-agent = { path = "../sbx-guest-agent" }
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
+# A clock tests can pause (request deadlines).
+tokio = { version = "1", features = ["test-util"] }
 rcgen = "0.13"
 tokio-tungstenite = "0.26"
 # The OpenAPI contract test parses `api/openapi.yaml` (dev-only: never linked into the daemon). serde_norway is the

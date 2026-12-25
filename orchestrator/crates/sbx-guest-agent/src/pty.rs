@@ -102,6 +102,17 @@ pub(crate) fn set_winsize(fd: RawFd, cols: u16, rows: u16) -> io::Result<()> {
     Ok(())
 }
 
+/// Give a terminal's slave to the user its command runs as (`0620`, as `login` leaves one), so that user can open
+/// `/dev/tty` and `/dev/pts/N` itself.
+pub(crate) fn give_to(slave: &OwnedFd, uid: u32, gid: u32) -> io::Result<()> {
+    let fd = slave.as_raw_fd();
+    // SAFETY: fchown and fchmod on our own fd.
+    if unsafe { libc::fchown(fd, uid, gid) } != 0 || unsafe { libc::fchmod(fd, 0o620) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// `TIOCGWINSZ`: (cols, rows) (tests).
 #[cfg(test)]
 pub(crate) fn get_winsize(fd: RawFd) -> io::Result<(u16, u16)> {

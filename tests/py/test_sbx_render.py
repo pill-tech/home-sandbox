@@ -499,9 +499,50 @@ class WireGuard(unittest.TestCase):
 @unittest.skipUnless(shutil.which("nft") and subprocess.run(["sudo", "-n", "nft", "list", "tables"], capture_output=True).returncode == 0
                      if shutil.which("sudo") else False, "nft with privileges not available")
 class NftSyntax(unittest.TestCase):
+    # Expressions a small guest kernel may be built without, each with a minimal chain that needs it.
+    OPTIONAL = {
+        "redirect": "type nat hook prerouting priority dstnat; tcp dport 1 redirect to :1",
+        "reject": "type filter hook input priority 0; tcp dport 1 reject with tcp reset",
+        "ct count": "type filter hook input priority 0; ct count over 1 drop",
+    }
+    # What nft prints when the kernel does not have an expression (also for a missing chain: hence the probe). With
+    # other tables loaded (Docker's), it may guess at a misspelt name instead.
+    ENOENT = re.compile(r"\S+?:(\d+):(\d+)-(\d+): Error: "
+                        r"(?:Could not process rule: No such file or directory|No such file or directory; did you mean .*)")
+
+    def nft(self, text):
+        return subprocess.run(["sudo", "-n", "nft", "-c", "-f", "-"], input=text, capture_output=True, text=True)
+
+    def lacks(self, expr):
+        p = self.nft(f"table inet probe {{\n chain c {{\n {self.OPTIONAL[expr]}\n }}\n}}\n")
+        return p.returncode != 0 and any(self.ENOENT.match(ln) for ln in p.stderr.splitlines())  # sudo may warn first
+
     def check(self, text):
-        p = subprocess.run(["sudo", "-n", "nft", "-c", "-f", "-"], input=text, capture_output=True, text=True)
-        self.assertEqual(p.returncode, 0, p.stderr)
+        """Passes, or skips if all that nft refuses is expressions this kernel lacks; any other error fails."""
+        p = self.nft(text)
+        if p.returncode == 0:
+            return
+        missing = set()
+        for line in (ln for ln in p.stderr.splitlines() if "Error:" in ln):
+            m = self.ENOENT.fullmatch(line)
+            self.assertTrue(m, p.stderr)
+            row, start, end = map(int, m.groups())
+            at = text.splitlines()[row - 1][start - 1:end]
+            # nft marks a refused reject or redirect by that word alone (a name may contain it), ct count by its statement.
+            here = {e for e in self.OPTIONAL if (e in at if e == "ct count" else e == at) and self.lacks(e)}
+            self.assertTrue(here, p.stderr)
+            missing |= here
+        self.assertTrue(missing, p.stderr)
+        self.skipTest(f"kernel {os.uname().release} lacks nft {', '.join(sorted(missing))}; nft reports no other error")
+
+    def outcome(self, text):
+        try:
+            self.check(text)
+        except unittest.SkipTest:  # would pass through assertRaises and skip the calling test
+            return "skip"
+        except self.failureException:
+            return "fail"
+        return "pass"
 
     def test_host(self):
         self.check(R.nft_host(cfg()))
@@ -514,6 +555,57 @@ class NftSyntax(unittest.TestCase):
 
     def test_dns(self):
         self.check(R.nft_dns(cfg()))
+
+    def test_real_defects_fail(self):
+        host, rule = R.nft_host(cfg()), 'iifname "veth-sbx-host" '
+        self.assertIn(rule + "drop", host)
+        for bad in ("jump nochain", "jump reject_log", "jump redirect_x", "ip saddr @reject_src drop", "dorp"):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.outcome(host.replace(rule + "drop", rule + bad, 1)), "fail")
+
+
+class NftSkipRule(unittest.TestCase):
+    """What NftSyntax.check skips and fails, on canned nft output: the same on every kernel, and without nft."""
+    PLAIN = "Could not process rule: No such file or directory"
+    GUESS = "No such file or directory; did you mean {} in table ip \u2018other\u2019?"
+
+    def outcome(self, rule, *refused, lacks=tuple(NftSyntax.OPTIONAL), msg=PLAIN, first=""):
+        """check()'s outcome when nft refuses these parts of `rule`, on a kernel without the `lacks` expressions."""
+        def nft(text):
+            parts = refused if text == rule else [e for e in lacks if NftSyntax.OPTIONAL[e] in text]
+            err = first
+            for part in parts:
+                row, line = next((n, ln) for n, ln in enumerate(text.splitlines(), 1) if part in ln)
+                at = line.index(part) + 1
+                err += f"/dev/stdin:{row}:{at}-{at + len(part) - 1}: Error: {msg}\n{line}\n"
+            return subprocess.CompletedProcess([], 1 if parts else 0, "", err)
+        case = NftSyntax()
+        case.nft = nft
+        return case.outcome(rule)
+
+    def test_missing_expressions_skip(self):
+        count = "add @s { ip saddr ct count over 64 }"
+        for rule, part in (("tcp dport 1 reject with tcp reset", "reject"), ("tcp dport 1 redirect to :1", "redirect"),
+                           (count + " drop", count)):
+            for msg in (self.PLAIN, self.GUESS.format("chain \u2018DOCKER\u2019")):
+                with self.subTest(part=part, msg=msg):
+                    self.assertEqual(self.outcome(rule, part, msg=msg), "skip")
+                    self.assertEqual(self.outcome(rule, part, msg=msg, lacks=()), "fail")
+        self.assertEqual(self.outcome(rule), "pass")
+
+    def test_names_containing_an_expression_fail(self):
+        for rule, part, guess in (("jump reject_log", "reject_log", "chain \u2018reject_log\u2019"),
+                                  ("jump redirect_x", "redirect_x", "chain \u2018redirect_x\u2019"),
+                                  ("ip saddr @reject_src drop", "@reject_src", "set \u2018reject_src\u2019")):
+            for msg in (self.PLAIN, self.GUESS.format(guess)):
+                with self.subTest(rule=rule, msg=msg):
+                    self.assertEqual(self.outcome(rule, part, msg=msg), "fail")
+                    self.assertEqual(self.outcome("reject\n" + rule, "reject", part, msg=msg), "fail")
+
+    def test_sudo_warning_before_the_errors(self):
+        warn = "sudo: unable to resolve host guest: Name or service not known\n"
+        self.assertEqual(self.outcome("tcp dport 1 reject", "reject", first=warn), "skip")
+        self.assertEqual(self.outcome("jump reject_log", "reject_log", first=warn), "fail")
 
 
 if __name__ == "__main__":

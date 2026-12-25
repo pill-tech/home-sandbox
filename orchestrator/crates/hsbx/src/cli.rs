@@ -2,6 +2,7 @@
 //! `/v1/sandboxes/{id}` route takes an ID or an active sandbox name, so `<ID|NAME>` is passed through as given.
 
 use crate::args::{self, Opts, Parsed};
+use crate::bases_build;
 use crate::config::{self, Globals, Resolved};
 use crate::cp;
 use crate::exec::{self, ExecReq, Sink};
@@ -16,18 +17,18 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// A plain JSON request.
-const CALL_WAIT: Duration = Duration::from_secs(60);
+pub(crate) const CALL_WAIT: Duration = Duration::from_secs(60);
 /// Requests that do heavy work before they answer (`stop`, `warm save`, `rebase`, `bases gc`, `export`).
-const LONG_WAIT: Duration = Duration::from_secs(1800);
+pub(crate) const LONG_WAIT: Duration = Duration::from_secs(1800);
 /// How long `--wait` (and `up`, `run`) waits for a sandbox to be running.
-const RUNNING_WAIT: Duration = Duration::from_secs(300);
+pub(crate) const RUNNING_WAIT: Duration = Duration::from_secs(300);
 const POLL: Duration = Duration::from_millis(500);
 /// The default base image of a new sandbox.
-const DEFAULT_BASE: &str = "generic";
+pub(crate) const DEFAULT_BASE: &str = "generic";
 /// `exec --stdin` sends stdin inside the request body, which the daemon caps at 2 MiB (base64 included).
 const MAX_EXEC_STDIN: u64 = 1024 * 1024;
-/// List pages (`ls`, `warm list`) followed at most.
-const MAX_PAGES: usize = 100;
+/// List pages (`ls`, `warm list`, `bench`) followed at most.
+pub(crate) const MAX_PAGES: usize = 100;
 
 pub fn main(argv: Vec<String>) -> i32 {
     let json = args::wants_json(&argv);
@@ -95,6 +96,11 @@ fn dispatch(g: &Globals, cmd: &str, o: &Opts) -> Result<Done, Fail> {
     match cmd {
         "init" => crate::init::init(o),
         "doctor" => doctor(g, o),
+        // Its flags are checked before anything else: a policy that makes no sense never starts to serve.
+        "mcp" => {
+            let policy = crate::mcp::Policy::from_opts(o)?;
+            crate::mcp::serve(&api(g)?, &policy)
+        }
         _ => {
             let api = api(g)?;
             let c = Ctx { api, json: g.json };
@@ -110,24 +116,55 @@ fn dispatch(g: &Globals, cmd: &str, o: &Opts) -> Result<Done, Fail> {
                 "kill" => lifecycle(&c, &o.pos[0], "kill", CALL_WAIT),
                 "resume" => resume(&c, o),
                 "destroy" => destroy(&c, o),
+                "bulk-kill" => bulk_kill(&c, o),
                 "persist" => persist(&c, o),
                 "rebase" => rebase(&c, o),
                 "export" => export(&c, o),
                 "cp" => cp_cmd(&c, o),
+                "fs" => crate::fs::run(&c, o),
+                "proc" => crate::proc::run(&c, o),
                 "bases" => bases(&c, o),
                 "warm" => warm(&c, o),
+                "bench" => crate::bench::bench(&c.api, c.json, o),
+                "token" => token(&c, o),
                 other => Err(Fail::usage("unknown_command", other.to_string())),
             }
         }
     }
 }
 
-struct Ctx {
-    api: Api,
-    json: bool,
+pub(crate) struct Ctx {
+    pub(crate) api: Api,
+    pub(crate) json: bool,
 }
 
-fn sb(id: &str) -> String {
+impl Ctx {
+    /// One JSON request.
+    pub(crate) fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, Fail> {
+        Ok(self.api.call(method, path, body, CALL_WAIT)?.1)
+    }
+}
+
+/// `bad_args` for `action` of `cmd` unless it has `n` arguments after it and no option but `takes`: a stray option is a
+/// mistake to report, not to ignore.
+pub(crate) fn check_args(
+    cmd: &str,
+    o: &Opts,
+    n: std::ops::RangeInclusive<usize>,
+    takes: &[&str],
+) -> Result<(), Fail> {
+    if n.contains(&(o.pos.len() - 1)) && o.flags.keys().all(|k| takes.contains(k)) {
+        return Ok(());
+    }
+    Err(bad_args(cmd))
+}
+
+pub(crate) fn bad_args(cmd: &str) -> Fail {
+    let spec = args::SPECS.iter().find(|s| s.name == cmd);
+    Fail::usage("bad_args", format!("usage: {}", spec.map_or("", |s| s.usage)))
+}
+
+pub(crate) fn sb(id: &str) -> String {
     format!("/v1/sandboxes/{}", segment(id))
 }
 
@@ -135,11 +172,11 @@ fn get_sandbox(api: &Api, id: &str) -> Result<Value, ApiError> {
     api.call("GET", &sb(id), None, CALL_WAIT).map(|(_, v)| v)
 }
 
-fn text<'a>(v: &'a Value, k: &str) -> &'a str {
+pub(crate) fn text<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or("")
 }
 
-fn state(v: &Value) -> &str {
+pub(crate) fn state(v: &Value) -> &str {
     text(v, "state")
 }
 
@@ -184,8 +221,12 @@ fn age_of(v: &Value) -> String {
 }
 
 fn labels_cell(v: &Value) -> String {
-    v["labels"]
-        .as_object()
+    pairs_cell(&v["labels"])
+}
+
+/// An object of strings as `k=v,k=v`.
+fn pairs_cell(v: &Value) -> String {
+    v.as_object()
         .map(|m| {
             m.iter()
                 .map(|(k, x)| format!("{k}={}", out::scalar(x)))
@@ -232,7 +273,7 @@ fn show_sandbox(v: Value) -> Done {
 }
 
 /// `K=V` pairs into a map (`--label`, `--env`).
-fn pairs(flag: &str, items: &[String]) -> Result<BTreeMap<String, String>, Fail> {
+pub(crate) fn pairs(flag: &str, items: &[String]) -> Result<BTreeMap<String, String>, Fail> {
     items
         .iter()
         .map(|kv| match kv.split_once('=') {
@@ -244,7 +285,12 @@ fn pairs(flag: &str, items: &[String]) -> Result<BTreeMap<String, String>, Fail>
 
 /// Polls the sandbox until it is running (`sandbox_failed` once it failed or is gone; `wait_timeout` past `wait`).
 /// A caught signal (from `sigs`) ends the wait as `interrupted`, exit `128 + n`.
-fn wait_running(api: &Api, id: &str, wait: Duration, sigs: Option<&SigPipe>) -> Result<Value, Fail> {
+pub(crate) fn wait_running(
+    api: &Api,
+    id: &str,
+    wait: Duration,
+    sigs: Option<&SigPipe>,
+) -> Result<Value, Fail> {
     let deadline = Instant::now() + wait;
     loop {
         let v = get_sandbox(api, id)?;
@@ -307,7 +353,7 @@ fn create_body(o: &Opts, persistent: bool, name: Option<&str>) -> Result<Value, 
     Ok(Value::Object(b))
 }
 
-fn post_create(api: &Api, body: &Value) -> Result<Value, Fail> {
+pub(crate) fn post_create(api: &Api, body: &Value) -> Result<Value, Fail> {
     let (_, v) = api.call("POST", "/v1/sandboxes", Some(body), LONG_WAIT)?;
     if text(&v, "id").is_empty() {
         return Err(Fail::general("bad_response", "create answered without an id"));
@@ -547,32 +593,30 @@ pub fn judge_smoke(out: &str) -> (Option<String>, usize, Vec<String>) {
     (kernel, blocked, problems)
 }
 
+/// The first of `prefer` the daemon has, else its first base; `None` when it has none.
+pub(crate) fn pick_base(api: &Api, prefer: &[&str]) -> Result<Option<String>, Fail> {
+    let (_, v) = api.call("GET", "/v1/bases", None, CALL_WAIT)?;
+    let names: Vec<&str> = v["bases"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|b| b["name"].as_str())
+        .collect();
+    let wanted = prefer.iter().copied().find(|w| names.contains(w));
+    Ok(wanted.or(names.first().copied()).map(str::to_owned))
+}
+
 /// `doctor --smoke`: an ephemeral sandbox is created, probed (kernel, isolation) and always destroyed.
 fn smoke(api: &Api, base: Option<&str>, add: &mut impl FnMut(&str, &'static str, String)) {
     let base = match base {
         Some(b) => b.to_string(),
-        None => match api.call("GET", "/v1/bases", None, CALL_WAIT) {
-            Ok((_, v)) => {
-                let names: Vec<&str> = v["bases"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|b| b["name"].as_str())
-                    .collect();
-                match ["base", "dev"]
-                    .into_iter()
-                    .find(|w| names.contains(w))
-                    .or(names.first().copied())
-                {
-                    Some(b) => b.to_string(),
-                    None => {
-                        add("smoke_base", "fail", "the daemon has no bases".into());
-                        return;
-                    }
-                }
+        None => match pick_base(api, &["base", "dev"]) {
+            Ok(Some(b)) => b,
+            Ok(None) => {
+                add("smoke_base", "fail", "the daemon has no bases".into());
+                return;
             }
-            Err(e) => {
-                let f = Fail::from(e);
+            Err(f) => {
                 add("smoke_base", "fail", format!("{}: {}", f.code, f.message));
                 return;
             }
@@ -1018,6 +1062,82 @@ fn destroy(c: &Ctx, o: &Opts) -> Result<Done, Fail> {
     Ok(Done::kv(rows, v))
 }
 
+/// The states `bulk-kill --state` takes.
+const STATES: [&str; 5] = ["starting", "running", "stopping", "stopped", "failed"];
+
+/// Exit 1 when a sandbox that should have gone is still there.
+fn bulk_kill(c: &Ctx, o: &Opts) -> Result<Done, Fail> {
+    let given = o.values("--label");
+    if given.is_empty() {
+        let spec = args::SPECS.iter().find(|s| s.name == "bulk-kill");
+        let usage = spec.map(|s| s.usage).unwrap_or("");
+        return Err(Fail::usage("bad_args", format!("usage: {usage}")));
+    }
+    let labels = pairs("--label", given)?;
+    // Two values for one key: whichever was dropped, the wrong sandboxes could go.
+    if let Some(kv) = given.iter().find(|kv| {
+        kv.split_once('=')
+            .is_some_and(|(k, v)| labels.get(k).is_some_and(|x| x != v))
+    }) {
+        return Err(Fail::usage(
+            "bad_value",
+            format!("--label {kv}: another value for the same key"),
+        ));
+    }
+    let states = o.values("--state");
+    if let Some(s) = states.iter().find(|s| !STATES.contains(&s.as_str())) {
+        return Err(Fail::usage(
+            "bad_value",
+            format!("--state {s}: expected {}", STATES.join("|")),
+        ));
+    }
+    let mut body = json!({"labels": labels, "dry_run": o.flag("--dry-run"), "force": o.flag("--force")});
+    if !states.is_empty() {
+        body["states"] = json!(states);
+    }
+    let (_, v) = c
+        .api
+        .call("POST", "/v1/sandboxes/bulk-kill", Some(&body), LONG_WAIT)?;
+    let Some(failed) = v["failed_count"].as_u64() else {
+        return Err(Fail::general(
+            "bad_response",
+            "bulk-kill answered without its counts",
+        ));
+    };
+    let mut sums = vec![];
+    let gone = if v["dry_run"].as_bool() == Some(true) {
+        sums.push(("dry_run".to_string(), "true".to_string()));
+        "would_kill"
+    } else {
+        "killed"
+    };
+    sums.push(("matched".into(), out::scalar(&v["matched"])));
+    for list in [gone, "skipped", "failed"] {
+        sums.push((list.into(), out::scalar(&v[format!("{list}_count")])));
+    }
+    let mut rows: Vec<Vec<String>> = vec![];
+    for (list, why) in [(gone, ""), ("skipped", "reason"), ("failed", "code")] {
+        for x in v[list].as_array().into_iter().flatten() {
+            rows.push(vec![
+                x.as_str().unwrap_or_else(|| text(x, "id")).to_string(),
+                list.to_string(),
+                text(x, why).to_string(),
+                text(x, "state").to_string(),
+                text(x, "name").to_string(),
+            ]);
+        }
+    }
+    let mut human = out::kv(&sums);
+    if !rows.is_empty() {
+        human.push_str(&out::table(&["ID", "RESULT", "REASON", "STATE", "NAME"], &rows));
+    }
+    Ok(Done::Show {
+        human,
+        json: v,
+        code: if failed > 0 { EXIT_GENERAL } else { 0 },
+    })
+}
+
 fn persist(c: &Ctx, o: &Opts) -> Result<Done, Fail> {
     let on = match o.pos.get(1).map(String::as_str) {
         None | Some("on") => true,
@@ -1178,7 +1298,21 @@ pub fn landed_dest(remote_path: &str, local_dir: &str) -> String {
 }
 
 fn bases(c: &Ctx, o: &Opts) -> Result<Done, Fail> {
-    match o.pos.first().map(String::as_str).unwrap_or("list") {
+    let action = o.pos.first().map(String::as_str).unwrap_or("list");
+    if action != "build" {
+        let stray = bases_build::OPTIONS.iter().find(|f| o.flag(f));
+        if let Some(f) = stray {
+            return Err(Fail::usage(
+                "bad_args",
+                format!("{f} is an option of bases build"),
+            ));
+        }
+        if let Some(x) = o.pos.get(1) {
+            return Err(Fail::usage("bad_args", format!("bases {action} takes no {x:?}")));
+        }
+    }
+    match action {
+        "build" => bases_build::build(&c.api, o),
         "list" => {
             let (_, v) = c.api.call("GET", "/v1/bases", None, CALL_WAIT)?;
             let size = |x: &Value| {
@@ -1212,8 +1346,23 @@ fn bases(c: &Ctx, o: &Opts) -> Result<Done, Fail> {
                     join(&p["pinned_by"]),
                 ]);
             }
+            // Only a host with bases built from images has the column.
+            let mut head = vec!["KIND", "NAME", "SHA256", "SIZE", "PINNED_BY"];
+            let all = [&v["bases"], &v["pinned_store"]];
+            let sources: Vec<String> = all
+                .iter()
+                .filter_map(|l| l.as_array())
+                .flatten()
+                .map(bases_build::source_cell)
+                .collect();
+            if sources.iter().any(|s| !s.is_empty()) {
+                head.push("SOURCE");
+                for (r, s) in rows.iter_mut().zip(sources) {
+                    r.push(s);
+                }
+            }
             Ok(Done::Show {
-                human: out::table(&["KIND", "NAME", "SHA256", "SIZE", "PINNED_BY"], &rows),
+                human: out::table(&head, &rows),
                 json: v,
                 code: 0,
             })
@@ -1231,7 +1380,7 @@ fn bases(c: &Ctx, o: &Opts) -> Result<Done, Fail> {
             ];
             Ok(Done::kv(rows, v))
         }
-        other => Err(Fail::usage("bad_args", format!("bases {other}: list|gc"))),
+        other => Err(Fail::usage("bad_args", format!("bases {other}: list|gc|build"))),
     }
 }
 
@@ -1325,9 +1474,266 @@ fn warm(c: &Ctx, o: &Opts) -> Result<Done, Fail> {
     }
 }
 
+/// `--ttl`: plain seconds, or a number with one of `s`, `m`, `h`, `d`, `w`.
+fn ttl_seconds(s: &str) -> Result<u64, Fail> {
+    let digits = s.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let unit = match &s[digits.len()..] {
+        "" | "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
+        "w" => 7 * 86_400,
+        _ => 0,
+    };
+    Some(digits)
+        .filter(|d| unit > 0 && !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|d| d.parse::<u64>().ok())
+        .and_then(|n| n.checked_mul(unit))
+        .ok_or_else(|| {
+            Fail::usage(
+                "bad_value",
+                format!("--ttl {s}: expected SECONDS, 30m, 24h or 7d"),
+            )
+        })
+}
+
+/// The id of a token to revoke. A whole `hsbx_tok_<id>_<secret>` is taken for its id: the secret never leaves this
+/// process, and what is neither is not echoed.
+fn token_id(s: &str) -> Result<String, Fail> {
+    let hex = match s.strip_prefix("hsbx_tok_") {
+        Some(rest) => rest.split('_').next(),
+        None => s.strip_prefix("tok_"),
+    };
+    hex.filter(|h| {
+        h.len() == 16
+            && h.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+    .map(|h| format!("tok_{h}"))
+    .ok_or_else(|| {
+        Fail::usage(
+            "bad_value",
+            "TOKEN_ID must be tok_<16 hex> (see hsbx token ls --all)",
+        )
+    })
+}
+
+fn scopes_cell(v: &Value) -> String {
+    v["scopes"]
+        .as_array()
+        .map(|a| a.iter().map(out::scalar).collect::<Vec<_>>().join(","))
+        .unwrap_or_default()
+}
+
+/// How long until a token expires (`never`; `-` once it has).
+fn expires_cell(v: &Value, now: i64) -> String {
+    match v["expires_at"].as_i64() {
+        None => "never".into(),
+        Some(t) if t > now => out::age(t - now),
+        Some(_) => String::new(),
+    }
+}
+
+fn token_status(v: &Value, now: i64) -> &'static str {
+    if !v["revoked_at"].is_null() {
+        "revoked"
+    } else if v["expires_at"].as_i64().is_some_and(|t| t <= now) {
+        "expired"
+    } else {
+        "active"
+    }
+}
+
+fn token(c: &Ctx, o: &Opts) -> Result<Done, Fail> {
+    let action = o.pos.first().map(String::as_str).unwrap_or("ls");
+    let usage = || {
+        let spec = args::SPECS.iter().find(|s| s.name == "token");
+        Fail::usage(
+            "bad_args",
+            format!("usage: {}", spec.map(|s| s.usage).unwrap_or("")),
+        )
+    };
+    // Each action takes its own options only: a stray one (say `--sandbox` on `ls`) is a mistake to report.
+    let (args, takes): (usize, &[&str]) = match action {
+        "ls" | "list" => (1, &["--all"]),
+        "create" => (
+            1,
+            &[
+                "--name",
+                "--scope",
+                "--sandbox",
+                "--label",
+                "--ttl",
+                "--never-expires",
+            ],
+        ),
+        "revoke" => (2, &[]),
+        // Not echoed: it may be a token given without a verb.
+        _ => return Err(usage()),
+    };
+    if o.pos.len().max(1) != args || o.flags.keys().any(|k| !takes.contains(k)) {
+        return Err(usage());
+    }
+    match action {
+        "create" => token_create(c, o, usage),
+        "revoke" => {
+            let id = token_id(&o.pos[1])?;
+            let (_, v) = c
+                .api
+                .call("DELETE", &format!("/v1/tokens/{id}"), None, CALL_WAIT)?;
+            let rows = vec![("id".to_string(), id), ("state".into(), out::scalar(&v["state"]))];
+            Ok(Done::kv(rows, v))
+        }
+        _ => {
+            let path = if o.flag("--all") {
+                "/v1/tokens?include_revoked=true"
+            } else {
+                "/v1/tokens"
+            };
+            let (_, v) = c.api.call("GET", path, None, CALL_WAIT)?;
+            let now = out::now();
+            let rows: Vec<Vec<String>> = v["tokens"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|t| {
+                    vec![
+                        text(t, "id").to_string(),
+                        token_status(t, now).to_string(),
+                        scopes_cell(t),
+                        text(t, "sandbox_id").to_string(),
+                        pairs_cell(&t["label_selector"]),
+                        expires_cell(t, now),
+                        t["last_used_at"]
+                            .as_i64()
+                            .map(|x| out::age(now - x))
+                            .unwrap_or_default(),
+                        text(t, "name").to_string(),
+                    ]
+                })
+                .collect();
+            let head = [
+                "ID", "STATUS", "SCOPES", "SANDBOX", "LABELS", "EXPIRES", "USED", "NAME",
+            ];
+            Ok(Done::Show {
+                human: out::table(&head, &rows),
+                json: v,
+                code: 0,
+            })
+        }
+    }
+}
+
+fn token_create(c: &Ctx, o: &Opts, usage: impl Fn() -> Fail) -> Result<Done, Fail> {
+    let scopes: Vec<&str> = o
+        .values("--scope")
+        .iter()
+        .flat_map(|s| s.split(','))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let name = o.value("--name").ok_or_else(&usage)?;
+    if scopes.is_empty() {
+        return Err(usage());
+    }
+    let mut body = json!({"name": name, "scopes": scopes});
+    if let Some(s) = o.value("--sandbox") {
+        body["sandbox_id"] = json!(s);
+    }
+    let labels = pairs("--label", o.values("--label"))?;
+    if !labels.is_empty() {
+        body["label_selector"] = json!(labels);
+    }
+    match (o.value("--ttl"), o.flag("--never-expires")) {
+        (Some(_), true) => {
+            return Err(Fail::usage(
+                "bad_args",
+                "--ttl and --never-expires exclude each other",
+            ))
+        }
+        (Some(t), false) => body["ttl_s"] = json!(ttl_seconds(t)?),
+        (None, true) => body["never_expires"] = json!(true),
+        (None, false) => {}
+    }
+    let (_, v) = c.api.call("POST", "/v1/tokens", Some(&body), CALL_WAIT)?;
+    if text(&v, "token").is_empty() {
+        return Err(Fail::general(
+            "bad_response",
+            "token create answered without a token",
+        ));
+    }
+    let rows = vec![
+        ("id".to_string(), text(&v, "id").to_string()),
+        ("name".into(), text(&v, "name").to_string()),
+        ("scopes".into(), scopes_cell(&v)),
+        ("sandbox".into(), text(&v, "sandbox_id").to_string()),
+        ("labels".into(), pairs_cell(&v["label_selector"])),
+        ("expires".into(), expires_cell(&v, out::now())),
+        ("token".into(), text(&v, "token").to_string()),
+    ];
+    Ok(Done::kv(rows, v))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_lifetimes_and_ids() {
+        for (s, want) in [
+            ("3600", 3600),
+            ("90s", 90),
+            ("30m", 1800),
+            ("24h", 86_400),
+            ("7d", 604_800),
+            ("2w", 1_209_600),
+        ] {
+            assert_eq!(ttl_seconds(s).unwrap(), want, "{s}");
+        }
+        for s in [
+            "",
+            "h",
+            "1y",
+            "1hh",
+            "-1",
+            "1.5h",
+            "1 h",
+            "h1",
+            "99999999999999999999h",
+            "99999999999999999w",
+        ] {
+            assert_eq!(ttl_seconds(s).unwrap_err().code, "bad_value", "{s:?}");
+        }
+        let hex = "ab".repeat(8);
+        let secret = "cd".repeat(32);
+        let id = format!("tok_{hex}");
+        assert_eq!(token_id(&id).unwrap(), id);
+        assert_eq!(token_id(&format!("hsbx_tok_{hex}_{secret}")).unwrap(), id);
+        for bad in [
+            secret.clone(),
+            format!("tok_{secret}"),
+            format!("hsbx_tok_{secret}"),
+            "../bases/gc".into(),
+        ] {
+            let f = token_id(&bad).unwrap_err();
+            assert_eq!(f.exit, 2);
+            assert!(!f.message.contains(&bad), "{}", f.message);
+        }
+        let t = json!({"expires_at": 100, "revoked_at": null});
+        assert_eq!(
+            (token_status(&t, 99), token_status(&t, 100)),
+            ("active", "expired")
+        );
+        assert_eq!(
+            (expires_cell(&t, 40), expires_cell(&t, 100)),
+            ("1m00s".into(), String::new())
+        );
+        assert_eq!(expires_cell(&json!({"expires_at": null}), 1), "never");
+        assert_eq!(
+            token_status(&json!({"expires_at": 100, "revoked_at": 5}), 200),
+            "revoked"
+        );
+    }
 
     #[test]
     fn smoke_judges_isolation() {

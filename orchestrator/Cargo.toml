@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/sbx-proto", "crates/sbx-guest-agent", "crates/sbx-snapstore", "crates/home-sandboxd", "crates/pill-sandbox-home", "crates/sbx-http-bridge", "crates/hsbx"]
 
 [workspace.package]
-version = "1.0.2"
+version = "1.1.0"
 edition = "2021"
 rust-version = "1.80"
 license = "MIT OR Apache-2.0"

@@ -109,6 +109,11 @@ fn io_error(what: &str, e: &io::Error) -> ApiError {
     }
 }
 
+fn hung_up(e: &io::Error) -> bool {
+    use io::ErrorKind::*;
+    matches!(e.kind(), BrokenPipe | ConnectionReset | ConnectionAborted)
+}
+
 /// `s` percent-encoded as one URL path segment or query value (unreserved bytes kept).
 pub fn segment(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -258,7 +263,7 @@ impl Api {
         &self,
         method: &str,
         path: &str,
-        body: Option<&Value>,
+        body: Option<(&str, &[u8])>,
         accept: &str,
         within: Duration,
     ) -> Result<TcpStream, ApiError> {
@@ -268,7 +273,6 @@ impl Api {
             .map_err(|e| io_error("socket", &e))?;
         s.set_write_timeout(Some(within))
             .map_err(|e| io_error("socket", &e))?;
-        let payload = body.map(|b| b.to_string()).unwrap_or_default();
         let host = if self.host.contains(':') {
             format!("[{}]", self.host)
         } else {
@@ -283,20 +287,23 @@ impl Api {
         if let Some(t) = &self.token {
             req.push_str(&format!("Authorization: Bearer {t}\r\n"));
         }
-        if body.is_some() {
+        if let Some((content_type, bytes)) = body {
             req.push_str(&format!(
-                "Content-Type: application/json\r\nContent-Length: {}\r\n",
-                payload.len()
+                "Content-Type: {content_type}\r\nContent-Length: {}\r\n",
+                bytes.len()
             ));
         } else if method != "GET" {
             req.push_str("Content-Length: 0\r\n");
         }
         req.push_str("\r\n");
-        req.push_str(&payload);
-        s.write_all(req.as_bytes())
-            .and_then(|_| s.flush())
-            .map_err(|e| io_error("sending the request", &e))?;
-        Ok(s)
+        let mut req = req.into_bytes();
+        req.extend_from_slice(body.map_or(&[], |(_, b)| b));
+        match s.write_all(&req).and_then(|_| s.flush()) {
+            // A daemon that refuses a large body before it has read it answers and closes: that answer is what counts.
+            Err(e) if hung_up(&e) && s.peek(&mut [0]).is_ok_and(|n| n > 0) => Ok(s),
+            Err(e) => Err(io_error("sending the request", &e)),
+            Ok(()) => Ok(s),
+        }
     }
 
     /// One request; its answer's status, headers and body reader (read errors past the head surface from the reader;
@@ -306,6 +313,20 @@ impl Api {
         method: &str,
         path: &str,
         body: Option<&Value>,
+        accept: &str,
+        within: Duration,
+    ) -> Result<Streamed, ApiError> {
+        let json = body.map(|b| b.to_string());
+        let body = json.as_ref().map(|b| ("application/json", b.as_bytes()));
+        self.stream_raw(method, path, body, accept, within)
+    }
+
+    /// [`Api::stream`] with a request body of any kind: its content type and bytes.
+    pub fn stream_raw(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<(&str, &[u8])>,
         accept: &str,
         within: Duration,
     ) -> Result<Streamed, ApiError> {
@@ -365,7 +386,15 @@ impl Api {
         body: Option<&Value>,
         within: Duration,
     ) -> Result<(u16, Value), ApiError> {
-        let st = self.stream(method, path, body, "application/json", within)?;
+        self.stream(method, path, body, "application/json", within)?
+            .json()
+    }
+}
+
+impl Streamed {
+    /// The whole answer as JSON: its status and body (`null` for an empty one), or the error of an error status.
+    pub fn json(self) -> Result<(u16, Value), ApiError> {
+        let st = self;
         let mut buf = Vec::new();
         st.body
             .take(MAX_JSON + 1)
@@ -604,6 +633,20 @@ mod tests {
             let _ = s.write_all(answer);
         });
         Api::new(&format!("http://{addr}"), None).unwrap()
+    }
+
+    /// The daemon refuses a large body without reading it and closes: the refusal is the error, not the broken pipe.
+    #[test]
+    fn a_refusal_before_the_whole_body_was_sent_is_the_error() {
+        let api = answer_once(
+            b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n\
+              {\"error\":{\"code\":\"not_found\",\"message\":\"no such sandbox\"}}",
+        );
+        let body = vec![0u8; 16 << 20];
+        let body = Some(("application/octet-stream", &body[..]));
+        let r = api.stream_raw("PUT", "/x", body, "application/json", Duration::from_secs(10));
+        let e = r.and_then(Streamed::ok).err().unwrap();
+        assert_eq!((e.status(), e.code()), (Some(404), "not_found"), "{e:?}");
     }
 
     fn body_of(api: &Api) -> Result<Vec<u8>, ApiError> {

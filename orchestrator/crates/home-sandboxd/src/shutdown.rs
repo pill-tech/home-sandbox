@@ -10,7 +10,11 @@
 //! - axum's graceful drain waits on every open connection with no deadline of its own (a client that stops reading a
 //!   stream, or a stream on a persistent guest that is still running, would hold it forever), so it is cut off
 //!   [`DRAIN_MARGIN`] after `SBX_SHUTDOWN_GRACE_S`, counted from the signal; the persistent shutdown runs meanwhile
-//!   and is bounded by the same deadline.
+//!   and is bounded by the same deadline;
+//! - a WebSocket exec is not part of that drain: axum lets go of a connection once it is upgraded, and the session runs
+//!   in a task of its own. So neither a session nor its drain after the guest's exit (`WS_DRAIN`, 2 s) ever delays the
+//!   exit; `main.rs`'s `shutdown_timeout` (1 s) drops those still there. All bounds together, `SBX_SHUTDOWN_GRACE_S`
+//!   (35 s) + [`DRAIN_MARGIN`] (2 s) + 1 s, stay under the unit's `TimeoutStopSec` (45 s).
 //!
 //! Connections still open at the deadline are dropped with the runtime when the daemon exits.
 

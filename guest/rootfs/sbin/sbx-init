@@ -5,10 +5,11 @@
 #   /dev /proc /sys, the per-VM ext4 upper disk /dev/vdb at /mnt/rw (hard write cap of the VM), an OverlayFS
 #   root (lower = EROFS, upper = /mnt/rw/upper), then pivot_root into it.
 # Stage 2 (same PID, new root): cgroup v2, devpts/shm/run, the /dev/fd and /dev/std{in,out,err} links (no udev or
-#   systemd makes them; never fatal), /var/lib/{docker,containerd} bound straight onto the upper disk (no
-#   overlay-on-overlay; every image layer counts against the cap), eth0 from the kernel's ip=
-#   argument, resolv.conf, the base's /etc/sysctl.d/*.conf (e.g. a base's raised inotify limits; skipped when the
-#   base has none or no sysctl, never fatal), RLIMIT_NOFILE raised to 65536 (never fatal), then exec tini as PID 1.
+#   systemd makes them; never fatal), binfmt_misc at /proc/sys/fs/binfmt_misc (skipped on a kernel without it, never
+#   fatal), /var/lib/{docker,containerd} bound straight onto the upper disk (no overlay-on-overlay; every image layer
+#   counts against the cap), /etc/hosts given localhost where it has none (never fatal), eth0 from the kernel's ip=
+#   argument, resolv.conf, the base's /etc/sysctl.d/*.conf (e.g. a base's raised inotify limits; skipped when the base
+#   has none or no sysctl, never fatal), RLIMIT_NOFILE raised to 65536 (never fatal), then exec tini as PID 1.
 # Stage 3 (child of tini): sbx-guest-agent (vsock 5252) and, where docker_autostart() says so, dockerd, each restarted
 #   if it exits. The agent runs with oom_score_adj -1000 and thaws an upper left frozen by a previous agent before it
 #   serves anything (P2-3). A base with /etc/home-sandbox/no-docker-autostart (generic) starts no dockerd (nor its
@@ -126,6 +127,29 @@ dev_links() {
   return 0
 }
 
+# /etc/hosts: docker bind-mounts its own over it while a base is built, so `docker export` packs a 0-byte file and nothing
+# in the guest resolves localhost. Where the file is missing or empty, write the two lines (0644); where it has content
+# but no 127.0.0.1 localhost entry, append them (on a line of their own). A file that already maps localhost is left
+# untouched, so an edit made in a sandbox survives its reboots. A failure only logs. hosts FILE (Stage 2 passes
+# /etc/hosts; the build and tests pass a scratch file).
+hosts() {
+  h_file=${1:-/etc/hosts} h_fresh=1 h_nl=""
+  grep -Eq '^[[:space:]]*127\.0\.0\.1[[:space:]]+([^#]*[[:space:]])?localhost([[:space:]#]|$)' "$h_file" 2>/dev/null && return 0
+  if [ -s "$h_file" ]; then
+    h_fresh=""
+    [ -z "$(tail -c 1 "$h_file" 2>/dev/null)" ] || h_nl=1
+  fi
+  {
+    [ -z "$h_nl" ] || echo
+    printf '127.0.0.1 localhost sbx\n::1 localhost ip6-localhost ip6-loopback\n'
+  } 2>/dev/null >>"$h_file" || {
+    log "hosts: could not write $h_file"
+    return 0
+  }
+  [ -z "$h_fresh" ] || chmod 0644 "$h_file" 2>/dev/null || log "hosts: could not chmod $h_file"
+  return 0
+}
+
 # RLIMIT_NOFILE: the kernel starts init at 1024 soft / 4096 hard, and tini, the agent, dockerd and every exec
 # inherit it (none of them sets it), which SQLite-heavy test suites run out of. Raise the hard limit first, then the
 # soft one (the soft limit can never be above the hard one, and dash's ulimit -Hn/-Sn set one each); never lower
@@ -145,6 +169,20 @@ nofile() {
   return 0
 }
 
+# binfmt_misc, which systemd mounts on a normal host. The kernel keeps the registered handlers only while the filesystem
+# is mounted somewhere: without this mount, a container that registers qemu for another architecture (`docker run
+# --privileged tonistiigi/binfmt --install arm64`) mounts it for itself alone, and its handlers are gone when it exits.
+# Idempotent; a kernel without CONFIG_BINFMT_MISC has no such directory and nothing happens; a failure only logs.
+# binfmt_misc DIR (Stage 2 passes /proc/sys/fs/binfmt_misc; the build and tests pass a scratch dir).
+binfmt_misc() {
+  bm_dir=${1:-/proc/sys/fs/binfmt_misc}
+  [ -d "$bm_dir" ] || return 0
+  mountpoint -q "$bm_dir" 2>/dev/null && return 0
+  mount -n -t binfmt_misc -o nosuid,nodev,noexec binfmt_misc "$bm_dir" 2>/dev/null ||
+    log "binfmt_misc: could not mount $bm_dir"
+  return 0
+}
+
 stage2() {
   umount -n -l /.oldroot 2>/dev/null || true
   mountpoint -q /run || mount -n -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run
@@ -153,11 +191,13 @@ stage2() {
   mountpoint -q /dev/shm || mount -n -t tmpfs -o mode=1777,nosuid,nodev tmpfs /dev/shm
   dev_links /dev
   mountpoint -q /sys/fs/cgroup || mount -n -t cgroup2 -o nsdelegate cgroup2 /sys/fs/cgroup || fatal "cgroup2"
+  binfmt_misc /proc/sys/fs/binfmt_misc
   # Docker and containerd write their layers straight to the capped upper disk.
   mkdir -p /var/lib/docker /var/lib/containerd /workspace
   mount -n --bind /mnt/rw/docker /var/lib/docker || fatal "bind /var/lib/docker"
   mount -n --bind /mnt/rw/containerd /var/lib/containerd || fatal "bind /var/lib/containerd"
   hostname sbx 2>/dev/null || true
+  hosts /etc/hosts
   network
   sysctls
   nofile 65536

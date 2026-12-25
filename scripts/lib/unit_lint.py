@@ -29,13 +29,14 @@ SECTIONS = {
                 "AmbientCapabilities", "PrivateTmp", "PrivateDevices", "ProtectKernelTunables", "ProtectKernelModules",
                 "ProtectControlGroups", "RestrictNamespaces", "LockPersonality", "MemoryDenyWriteExecute",
                 "RestrictAddressFamilies", "SystemCallFilter", "ReadWritePaths", "BindPaths", "MemoryMax",
-                "TasksMax", "IPAddressDeny", "IPAddressAllow", "LogRateLimitIntervalSec", "LogRateLimitBurst", "LogLevelMax",
+                "TasksMax", "Delegate", "IPAddressDeny", "IPAddressAllow", "LogRateLimitIntervalSec", "LogRateLimitBurst", "LogLevelMax",
                 "StandardOutput", "StandardError"},
     "Socket": {"ListenStream", "BindToDevice", "Accept", "NoDelay", "KeepAlive", "Backlog", "FreeBind", "Service",
                "IPAddressDeny", "IPAddressAllow"},
     "Timer": {"OnBootSec", "OnUnitActiveSec", "OnCalendar", "AccuracySec", "RandomizedDelaySec", "Persistent", "Unit"},
     "Install": {"WantedBy", "RequiredBy", "Also", "Alias"},
 }
+NO = {"", "no", "n", "false", "f", "off", "0"}  # what systemd reads as false (an empty value: the default)
 POOL_UNITS = ("home-sandbox-oci-", "home-sandboxd")
 EXEC = re.compile(r"^Exec(Condition|Start|StartPre|StartPost|Stop|StopPost|Reload)$")
 REFS = {"After", "Before", "Wants", "Requires", "Requisite", "BindsTo", "PartOf", "Unit", "Also"}
@@ -178,6 +179,16 @@ def main(unit_dir, repo):
             types = [v for _, k, v in svc if k == "Type"]
             if types == ["oneshot"] and any(k == "Restart" and v == "always" for _, k, v in svc):
                 errors.append(f"{path}: Type=oneshot cannot use Restart=always")
+        # Each VMM gets its own limited cgroup inside the unit's delegated subtree (home-sandboxd's cgroup.rs).
+        if u == "home-sandboxd.service":
+            got = {c for _, k, v in secs.get("Service", []) if k == "Delegate" for c in v.split()}
+            if got != {"cpu", "memory", "io", "pids"}:
+                errors.append(f"{path}: must set Delegate=cpu memory io pids")
+        # A delegated subtree is there to be written to; ProtectControlGroups= makes all of cgroupfs read-only.
+        if u.endswith(".service") and any(k == "Delegate" and v.lower() not in NO for _, k, v in secs.get("Service", [])):
+            for n, k, v in secs["Service"]:
+                if k == "ProtectControlGroups" and v.lower() not in NO:
+                    errors.append(f"{path}:{n}: ProtectControlGroups={v} makes the delegated cgroups (Delegate=) read-only")
         if u.endswith(".timer"):
             target = next((v for _, k, v in secs.get("Timer", []) if k == "Unit"), u[:-6] + ".service")
             if target not in names:

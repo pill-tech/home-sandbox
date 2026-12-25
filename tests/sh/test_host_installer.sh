@@ -349,6 +349,30 @@ assert_eq "$(grep -c '^After=' "$E")" 1 "one After= line"
 assert_no_match "$(grep -E '^(Wants|Requires|BindsTo|Requisite)=' "$E")" 'docker' "and no dependency on Docker"
 
 echo "-- POSIX"
+echo "-- preflight: Landlock (the function itself: --root skips the preflight)"
+landlock() { # landlock LSMS [SBX_VMM_LANDLOCK]: what check_landlock says, then its verdict
+  if [ "$1" = - ]; then rm -f "$T_TMP/lsm"; else printf '%s' "$1" >"$T_TMP/lsm"; fi
+  "$SH" -c 'pf_fail=0
+pf() { echo "FAIL $*"; pf_fail=1; }
+pf_ok() { echo "ok $*"; }
+warn() { echo "WARN $*"; }
+'"$(sed -n '/^check_landlock() {$/,/^}$/p' "$I")"'
+check_landlock "$@"; echo "pf_fail=$pf_fail"' sh "$T_TMP/lsm" "${2:-}" 2>&1
+}
+assert_eq "$(landlock lockdown,capability,landlock,yama,apparmor)" "$(printf 'ok Landlock\npf_fail=0')" "Landlock active"
+assert_eq "$(landlock landlock off)" "$(printf 'ok Landlock\npf_fail=0')" "Landlock the only one"
+out=$(landlock lockdown,capability,yama,apparmor)
+assert_contains "$out" "FAIL Landlock is not active (LSMs: lockdown,capability,yama,apparmor): add landlock to the lsm= boot parameter" "an lsm= without it is refused"
+assert_contains "$out" "pf_fail=1" "... and fails the preflight"
+assert_contains "$(landlock capability,notlandlock enforce)" "pf_fail=1" "only the exact name counts"
+for m in best-effort off; do
+  out=$(landlock capability,yama "$m")
+  assert_contains "$out" "WARN Landlock is not active" "a kept SBX_VMM_LANDLOCK=$m: a warning"
+  assert_contains "$out" "pf_fail=0" "... only"
+done
+out=$(landlock -)
+assert_contains "$out" "WARN cannot read" "no securityfs: a warning"
+assert_contains "$out" "pf_fail=0" "... only"
 if command -v dash >/dev/null 2>&1; then dash -n "$I" && t_ok "dash -n install.sh" || t_fail "dash -n"; fi
 head -1 "$I" | grep -qx '#!/bin/sh' && t_ok "#!/bin/sh" || t_fail "shebang"
 grep -nE '^\s*(local|declare|typeset) |(^|\s)\[\[\s|<<<|\$\{[A-Za-z_]+//|\bfunction ' "$I" && t_fail "bashisms in install.sh" || t_ok "no bashisms"

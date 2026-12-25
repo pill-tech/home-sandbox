@@ -1,0 +1,36 @@
+{
+  "name": "home-sandbox",
+  "version": "1.1.0",
+  "description": "Client of home-sandboxd: Firecracker microVM sandboxes on a host you own",
+  "type": "module",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/pill-tech/home-sandbox",
+    "directory": "sdk/typescript"
+  },
+  "homepage": "https://github.com/pill-tech/home-sandbox",
+  "keywords": ["sandbox", "firecracker", "microvm", "agents"],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": ["dist", "src", "README.md"],
+  "sideEffects": false,
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prepack": "npm run build",
+    "test": "python3 ../conformance/run.py --adapters typescript"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "typescript": ">=5.8"
+  }
+}

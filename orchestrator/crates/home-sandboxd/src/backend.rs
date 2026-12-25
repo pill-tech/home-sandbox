@@ -4,9 +4,13 @@
 //! into a file (P1-2). Tests use a mock that serves the real guest agent behind an emulated hybrid-vsock
 //! socket, so the whole lifecycle runs without `/dev/kvm`.
 
+use crate::cgroup::{self, Cgroups, Leaf};
+use crate::confinement::{self, Landlock, VmRuleset};
+use crate::spawn::{self, SpawnError};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
+use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicI32, Ordering as AtomicOrdering};
@@ -138,6 +142,17 @@ pub trait Backend: Send + Sync {
     fn vm_rss_mib(&self, _id: &str) -> Option<u64> {
         None
     }
+    /// How this backend confines its VMMs (`/v1/health`).
+    fn confinement(&self) -> Confinement {
+        Confinement::default()
+    }
+}
+
+/// How every VMM is confined, settled once at startup.
+#[derive(Clone, Debug, Default)]
+pub struct Confinement {
+    pub landlock: Landlock,
+    pub cgroups: Cgroups,
 }
 
 /// Kernel command line handed to the guest: network config for `sbx-init` (`ip=` in the kernel's own
@@ -485,6 +500,20 @@ pub fn fc_calls(spec: &VmSpec) -> Vec<(String, Value)> {
     ]
 }
 
+/// Waits until `sock` accepts a connection; false once the VMM has exited or after `limit`. The file alone is not
+/// enough: Firecracker's bind(2) creates it a moment before listen(2), and a connect in between is refused.
+async fn api_sock_ready(sock: &Path, exited: &watch::Receiver<bool>, limit: Duration) -> bool {
+    let t = tokio::time::Instant::now();
+    while UnixStream::connect(sock).await.is_err() {
+        if *exited.borrow() || t.elapsed() > limit {
+            return false;
+        }
+        // A connect that fails costs microseconds, and every tick is boot latency.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    true
+}
+
 type KillTx = mpsc::UnboundedSender<()>;
 
 struct Live {
@@ -501,13 +530,15 @@ struct Live {
 
 pub struct FirecrackerBackend {
     pub bin: PathBuf,
+    confinement: Confinement,
     live: Arc<Mutex<HashMap<String, Live>>>,
 }
 
 impl FirecrackerBackend {
-    pub fn new(bin: PathBuf) -> FirecrackerBackend {
+    pub fn new(bin: PathBuf, confinement: Confinement) -> FirecrackerBackend {
         FirecrackerBackend {
             bin,
+            confinement,
             live: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -563,17 +594,165 @@ fn drop_privileges(uid: u32, gid: u32, groups: &[libc::gid_t]) -> std::io::Resul
     // The OOM bias first, while still root (see raise_child_oom_score_adj). A VMM that cannot be raised is not
     // started (fail closed).
     raise_child_oom_score_adj()?;
+    // The plain system calls, for this one thread: libc's setgroups/setgid/setuid also change every other thread they know
+    // of, and in a child made by clone3 that means taking a lock and signalling threads that are not there (spawn.rs).
     // SAFETY: setsid/setgroups/setgid/setuid with valid arguments in the child.
     unsafe {
         if libc::setsid() < 0
-            || libc::setgroups(groups.len(), groups.as_ptr()) != 0
-            || libc::setgid(gid) != 0
-            || libc::setuid(uid) != 0
+            || libc::syscall(libc::SYS_setgroups, groups.len(), groups.as_ptr()) != 0
+            || libc::syscall(libc::SYS_setgid, gid) != 0
+            || libc::syscall(libc::SYS_setuid, uid) != 0
         {
             return Err(std::io::Error::last_os_error());
         }
     }
     Ok(())
+}
+
+/// What the forked child does before it execs Firecracker. Everything it needs was made by the parent: only
+/// async-signal-safe system calls here, no allocation. Any step that fails fails the launch.
+struct ChildSetup {
+    uid: u32,
+    gid: u32,
+    groups: Vec<libc::gid_t>,
+    /// The VM's open `cgroup.procs` (`None`: nothing to join, or born in its cgroup) and Landlock ruleset, both O_CLOEXEC.
+    cgroup: Option<RawFd>,
+    landlock: Option<RawFd>,
+}
+
+impl ChildSetup {
+    fn apply(&self) -> std::io::Result<()> {
+        // While still root: into the VM's cgroup, before the VMM can use anything.
+        if let Some(fd) = self.cgroup {
+            cgroup::attach_self(fd)?;
+        }
+        drop_privileges(self.uid, self.gid, &self.groups)?;
+        // Last: /proc/self is out of reach from here on, and so is every file that is not this VM's.
+        if let Some(fd) = self.landlock {
+            confinement::restrict_self(fd)?;
+        }
+        Ok(())
+    }
+}
+
+/// A running VMM: started by `Command`, or by [`spawn::spawn`] inside its cgroup.
+enum Vmm {
+    Forked(tokio::process::Child),
+    Cloned(spawn::Cloned),
+}
+
+impl Vmm {
+    fn pid(&self) -> Option<i32> {
+        match self {
+            Vmm::Forked(c) => c.id().map(|p| p as i32),
+            Vmm::Cloned(c) => Some(c.pid()),
+        }
+    }
+
+    /// Drains its stdout and stderr into `console`.
+    fn drain(&mut self, console: &Arc<Mutex<Ring>>) -> [Option<tokio::task::JoinHandle<()>>; 2] {
+        fn go<R: AsyncRead + Unpin + Send + 'static>(
+            r: Option<R>,
+            console: &Arc<Mutex<Ring>>,
+        ) -> Option<tokio::task::JoinHandle<()>> {
+            r.map(|r| tokio::spawn(drain(r, console.clone())))
+        }
+        match self {
+            Vmm::Forked(c) => [go(c.stdout.take(), console), go(c.stderr.take(), console)],
+            Vmm::Cloned(c) => [go(c.stdout.take(), console), go(c.stderr.take(), console)],
+        }
+    }
+
+    /// Never signals a pid that has been reaped.
+    fn start_kill(&mut self) {
+        let _ = match self {
+            Vmm::Forked(c) => c.start_kill(),
+            Vmm::Cloned(c) => c.start_kill(),
+        };
+    }
+
+    /// Waits for its end and reaps it: the signal that ended it, if one did. Cancel safe.
+    async fn wait(&mut self) -> Option<i32> {
+        use std::os::unix::process::ExitStatusExt;
+        match self {
+            Vmm::Forked(c) => c.wait().await.ok().and_then(|s| s.signal()),
+            Vmm::Cloned(c) => c.wait().await.ok().flatten(),
+        }
+    }
+}
+
+/// Starts the VMM of `spec`: inside its cgroup from its first instruction (`clone3`) where there is one, else, and where the
+/// kernel or a system call filter does not allow that, by fork, joining the cgroup before anything else.
+fn start_vmm(
+    bin: &Path,
+    spec: &VmSpec,
+    ruleset: Option<&VmRuleset>,
+    leaf: Option<&Leaf>,
+) -> Result<Vmm, String> {
+    let api_sock = spec.api_sock();
+    let id = spec.id.replace('_', "-");
+    let args: [&std::ffi::OsStr; 4] = [
+        "--api-sock".as_ref(),
+        api_sock.as_os_str(),
+        "--id".as_ref(),
+        id.as_ref(),
+    ];
+    // Its log timestamps would make libc open /etc/localtime, which its Landlock rules rightly refuse.
+    let env = [("TZ", "UTC0")];
+    let setup = |cgroup: Option<RawFd>| ChildSetup {
+        uid: spec.uid,
+        gid: spec.gid,
+        groups: spec.kvm_gid.into_iter().collect(),
+        cgroup,
+        landlock: ruleset.map(|r| r.as_raw_fd()),
+    };
+    let ctx = |e: &dyn std::fmt::Display| format!("spawn {}: {e}", bin.display());
+    // Command looks a bare name up in PATH; execve does not.
+    if let Some(dir) = leaf.and_then(|l| l.dir_fd()).filter(|_| bin.is_absolute()) {
+        let argv: Vec<&std::ffi::OsStr> = [bin.as_os_str()].into_iter().chain(args).collect();
+        let program = spawn::Program::new(&argv, &env).map_err(|e| ctx(&e))?;
+        let setup = setup(None);
+        match spawn::spawn(&program, Some(dir), &|| setup.apply()) {
+            Ok(c) => return Ok(Vmm::Cloned(c)),
+            Err(SpawnError::Failed(e)) => return Err(ctx(&e)),
+            Err(SpawnError::Unsupported(e)) => {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    eprintln!(
+                        "home-sandboxd: warning: no clone3 into a cgroup here ({e}): each VMM joins its cgroup after \
+                         its fork, which takes a few milliseconds longer"
+                    )
+                });
+            }
+        }
+    }
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(args)
+        .envs(env)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(false);
+    let setup = setup(leaf.and_then(|l| l.procs_fd()));
+    // SAFETY: ChildSetup::apply only issues async-signal-safe syscalls. Its descriptors stay open in this process until
+    // spawn() has returned.
+    unsafe {
+        cmd.pre_exec(move || setup.apply());
+    }
+    cmd.spawn().map(Vmm::Forked).map_err(|e| ctx(&e))
+}
+
+/// Makes what confines `spec`'s VMM (blocking file system calls), before the fork.
+fn prepare(c: &Confinement, bin: &Path, spec: &VmSpec) -> Result<(Option<VmRuleset>, Option<Leaf>), String> {
+    let ruleset = match c.landlock {
+        Landlock::Enforced { abi } => Some(VmRuleset::build(abi, bin, spec)?),
+        Landlock::Off | Landlock::Unavailable => None,
+    };
+    let leaf = match c.cgroups.tree() {
+        Some(t) => Some(t.create(&spec.id, spec.vcpu, spec.mem_mib)?),
+        None => None,
+    };
+    Ok((ruleset, leaf))
 }
 
 impl Backend for FirecrackerBackend {
@@ -582,36 +761,26 @@ impl Backend for FirecrackerBackend {
             for p in [spec.api_sock(), spec.vsock_uds()] {
                 let _ = std::fs::remove_file(p);
             }
-            let (uid, gid) = (spec.uid, spec.gid);
-            let groups: Vec<libc::gid_t> = spec.kvm_gid.into_iter().collect();
-            let mut cmd = tokio::process::Command::new(&self.bin);
-            cmd.arg("--api-sock")
-                .arg(spec.api_sock())
-                .arg("--id")
-                .arg(spec.id.replace('_', "-"))
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .kill_on_drop(false);
-            // SAFETY: drop_privileges only issues async-signal-safe syscalls.
-            unsafe {
-                cmd.pre_exec(move || drop_privileges(uid, gid, &groups));
+            let (c, bin, mut spec) = (self.confinement.clone(), self.bin.clone(), spec.clone());
+            let (spec, ruleset, mut leaf) = tokio::task::spawn_blocking(move || {
+                let (ruleset, leaf) = prepare(&c, &bin, &spec)?;
+                // The rules name resolved files: Firecracker is given those, not a symlink that may move meanwhile.
+                if let Some(r) = &ruleset {
+                    (spec.kernel, spec.rootfs) = (r.kernel.clone(), r.rootfs.clone());
+                }
+                Ok::<_, String>((spec, ruleset, leaf))
+            })
+            .await
+            .map_err(|e| format!("preparing the VMM's confinement: {e}"))??;
+            let spec = &spec;
+            let mut child = start_vmm(&self.bin, spec, ruleset.as_ref(), leaf.as_ref())?;
+            drop(ruleset);
+            if let Some(l) = leaf.as_mut() {
+                l.spawned();
             }
-            let mut child = cmd
-                .spawn()
-                .map_err(|e| format!("spawn {}: {e}", self.bin.display()))?;
-            let pid = child.id().map(|p| p as i32);
+            let pid = child.pid();
             let console = Arc::new(Mutex::new(Ring::new(CONSOLE_RING)));
-            let drains = [
-                child
-                    .stdout
-                    .take()
-                    .map(|o| tokio::spawn(drain(o, console.clone()))),
-                child
-                    .stderr
-                    .take()
-                    .map(|e| tokio::spawn(drain(e, console.clone()))),
-            ];
+            let drains = child.drain(&console);
             let (tx, rx) = watch::channel(false);
             let (ktx, mut krx) = mpsc::unbounded_channel::<()>();
             let reaped = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -623,34 +792,35 @@ impl Backend for FirecrackerBackend {
                     api_sock: spec.api_sock(),
                     pid,
                     exited: reaped.clone(),
-                    uid,
+                    uid: spec.uid,
                 },
             );
             let (live, id) = (self.live.clone(), spec.id.clone());
             let exit_signal = Arc::new(AtomicI32::new(0));
             let sig = exit_signal.clone();
-            // The only owner of `child`: it kills through tokio (which never signals a reaped pid) and
+            // The only owner of `child`: it kills through tokio or a pidfd (neither ever signals a reaped pid) and
             // reaps. M2: no bare-pid SIGKILL anywhere.
             tokio::spawn(async move {
-                let status = loop {
+                let signal = loop {
                     tokio::select! {
-                        st = child.wait() => break st.ok(),
+                        s = child.wait() => break s,
                         k = krx.recv() => {
                             if k.is_some() {
-                                let _ = child.start_kill();
+                                child.start_kill();
                             } else {
-                                break child.wait().await.ok();
+                                break child.wait().await;
                             }
                         }
                     }
                 };
                 // Reaped: its pid may be reused and its socket path is dead from here on (Phase 5f).
                 reaped.store(true, AtomicOrdering::SeqCst);
-                {
-                    use std::os::unix::process::ExitStatusExt;
-                    if let Some(n) = status.and_then(|s| s.signal()) {
-                        sig.store(n, AtomicOrdering::SeqCst);
-                    }
+                // Before the exit is announced: a resume finds the sandbox's cgroup gone.
+                if let Some(l) = leaf {
+                    let _ = tokio::task::spawn_blocking(move || l.finish()).await;
+                }
+                if let Some(n) = signal {
+                    sig.store(n, AtomicOrdering::SeqCst);
                 }
                 for d in drains.into_iter().flatten() {
                     let _ = tokio::time::timeout(Duration::from_secs(2), d).await;
@@ -670,14 +840,9 @@ impl Backend for FirecrackerBackend {
                 let _ = tx.send(true);
             });
             let sock = spec.api_sock();
-            let mut waited = 0;
-            while !sock.exists() {
-                if *rx.borrow() || waited > 3000 {
-                    self.kill(&spec.id);
-                    return Err("firecracker did not create its API socket".into());
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-                waited += 10;
+            if !api_sock_ready(&sock, &rx, Duration::from_secs(3)).await {
+                self.kill(&spec.id);
+                return Err("firecracker did not open its API socket".into());
             }
             for (path, body) in fc_calls(spec) {
                 if let Err(e) = fc_put(&sock, &path, &body).await {
@@ -734,6 +899,10 @@ impl Backend for FirecrackerBackend {
             .and_then(|l| l.pid)?;
         rss_mib_of(pid)
     }
+
+    fn confinement(&self) -> Confinement {
+        self.confinement.clone()
+    }
 }
 
 #[cfg(test)]
@@ -747,6 +916,9 @@ pub mod mock {
     use std::sync::Mutex;
     use tokio::net::UnixListener;
 
+    /// What a scripted guest does with a connection that opened with the message given.
+    pub type Script = Arc<dyn Fn(sbx_proto::Message, UnixStream) -> BoxFut<'static, ()> + Send + Sync>;
+
     type MockVm = (watch::Sender<bool>, tokio::task::JoinHandle<()>, Arc<AtomicI32>);
 
     #[derive(Default)]
@@ -755,11 +927,13 @@ pub mod mock {
         pub fail_launch: Mutex<bool>,
         /// A hostile guest: answers `Ping`, then reads and ignores everything else (never answers).
         pub hostile: Mutex<bool>,
+        /// A guest that does as the test says, but for `Ping`, which it answers.
+        pub script: Mutex<Option<Script>>,
         /// Delay before the agent starts answering (boot time).
         pub boot_delay_ms: Mutex<u64>,
-        /// A guest agent from before out-of-band exec control: a connection that opens with `ExecSignal` or
-        /// `ExecKill` (tags 21, 22) gets what such an agent answers (`bad_frame`, "unknown frame tag 21"), counted
-        /// in `legacy_rejected`.
+        /// A guest agent from before out-of-band exec control: a connection that opens with `ExecSignal`, `ExecKill`
+        /// (tags 21, 22) or any request for files or processes (25 and up) gets what such an agent answers
+        /// (`bad_frame`, "unknown frame tag 21"), counted in `legacy_rejected`.
         pub legacy_agent: Mutex<bool>,
         pub legacy_rejected: Arc<AtomicUsize>,
         /// Firecracker's hybrid-vsock hangup: the host's close reaches the guest only after every byte the host
@@ -768,12 +942,18 @@ pub mod mock {
         /// passes the EOF on only after the bytes. Without it (AF_UNIX straight through) a hangup is seen at once.
         pub fc_hangup: Mutex<bool>,
         vms: Mutex<HashMap<String, MockVm>>,
+        /// While set, a VMM that dies (killed by the daemon or not) has its exit signal recorded but stays unreaped:
+        /// its `exited` turns true only at [`MockBackend::reap`], as a real one's does some time after its SIGKILL.
+        pub hold_exits: AtomicBool,
+        unreaped: Mutex<HashMap<String, watch::Sender<bool>>>,
         pub launched: Mutex<Vec<VmSpec>>,
         /// Runs once inside the next `launch`, as the VMM opens its drives (e.g. a base reinstalled meanwhile).
         #[allow(clippy::type_complexity)]
         pub on_launch: Mutex<Option<Box<dyn FnOnce(&VmSpec) + Send>>>,
         /// Phase 5f: each live VM's emulated virtio-balloon (present from launch until the VMM dies).
         pub balloon: MockBalloons,
+        /// How it says its VMMs are confined.
+        pub confinement: Mutex<Confinement>,
     }
 
     /// One VM's emulated balloon: its statistics, the host RSS of its "VMM", and every target it was set to.
@@ -944,13 +1124,26 @@ pub mod mock {
             if let Some((tx, task, sig)) = self.vms.lock().unwrap().remove(id) {
                 sig.store(signal, AtomicOrdering::SeqCst);
                 task.abort();
-                let _ = tx.send(true);
+                if self.hold_exits.load(Ordering::SeqCst) {
+                    self.unreaped.lock().unwrap().insert(id.to_string(), tx);
+                } else {
+                    let _ = tx.send(true);
+                }
             }
+        }
+        /// `id`'s VMM died under `hold_exits` and was not reaped yet.
+        pub fn is_unreaped(&self, id: &str) -> bool {
+            self.unreaped.lock().unwrap().contains_key(id)
+        }
+        /// Reap the dead VMM of `id` that `hold_exits` held back.
+        pub fn reap(&self, id: &str) {
+            let tx = self.unreaped.lock().unwrap().remove(id);
+            let _ = tx.expect("a dead, unreaped VMM").send(true);
         }
     }
 
-    /// The tag of the connection's first frame when it is `ExecSignal` or `ExecKill` (21 or 22). Peeks, reads nothing.
-    fn exec_control_tag(s: &std::os::unix::net::UnixStream) -> Option<u8> {
+    /// The tag of the connection's first frame when a `legacy_agent` does not know it. Peeks, reads nothing.
+    fn newer_tag(s: &std::os::unix::net::UnixStream) -> Option<u8> {
         let mut b = [0u8; 5];
         // SAFETY: recv(2) into a valid local buffer of the length given.
         let n = unsafe {
@@ -961,7 +1154,7 @@ pub mod mock {
                 libc::MSG_PEEK | libc::MSG_WAITALL,
             )
         };
-        (n == 5 && matches!(b[4], 21 | 22)).then_some(b[4])
+        (n == 5 && matches!(b[4], 21 | 22 | 25..)).then_some(b[4])
     }
 
     /// Read one frame off `s` without decoding it.
@@ -1007,6 +1200,9 @@ pub mod mock {
     }
 
     impl Backend for MockBackend {
+        fn confinement(&self) -> Confinement {
+            self.confinement.lock().unwrap().clone()
+        }
         fn launch<'a>(&'a self, spec: &'a VmSpec) -> BoxFut<'a, Result<Launched, String>> {
             Box::pin(async move {
                 if *self.fail_launch.lock().unwrap() {
@@ -1024,6 +1220,7 @@ pub mod mock {
                 let cfg = AgentConfig::simulated(&self.workspace);
                 let (tx, rx) = watch::channel(false);
                 let hostile = *self.hostile.lock().unwrap();
+                let script = self.script.lock().unwrap().clone();
                 let legacy = *self.legacy_agent.lock().unwrap();
                 let fc_hangup = *self.fc_hangup.lock().unwrap();
                 let rejected = self.legacy_rejected.clone();
@@ -1032,8 +1229,20 @@ pub mod mock {
                     while let Ok((mut s, _)) = l.accept().await {
                         let cfg = cfg.clone();
                         let rejected = rejected.clone();
+                        let script = script.clone();
                         tokio::spawn(async move {
                             if sbx_proto::asyncio::accept_handshake(&mut s).await.is_err() {
+                                return;
+                            }
+                            if let Some(script) = script {
+                                use sbx_proto::asyncio::{read_msg, write_msg};
+                                match read_msg(&mut s).await {
+                                    Ok(sbx_proto::Message::Ping) => {
+                                        let _ = write_msg(&mut s, &sbx_proto::Message::Pong).await;
+                                    }
+                                    Ok(m) => script(m, s).await,
+                                    Err(_) => {}
+                                }
                                 return;
                             }
                             if hostile {
@@ -1063,9 +1272,9 @@ pub mod mock {
                                 ss
                             };
                             let _ = tokio::task::spawn_blocking(move || {
-                                if let Some(tag) = legacy.then(|| exec_control_tag(&ss)).flatten() {
+                                if let Some(tag) = legacy.then(|| newer_tag(&ss)).flatten() {
                                     rejected.fetch_add(1, Ordering::SeqCst);
-                                    // What an agent without tags 21/22 does: the frame does not decode, so it answers
+                                    // What an agent without that tag does: the frame does not decode, so it answers
                                     // `bad_frame` with the decoder's words and drops the connection.
                                     let mut ss = ss;
                                     let _ = skip_frame(&mut ss);
@@ -1131,6 +1340,7 @@ pub mod mock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::confinement::AbiProbe;
 
     fn spec() -> VmSpec {
         VmSpec {
@@ -1354,7 +1564,9 @@ mod tests {
         let raise = body
             .find("raise_child_oom_score_adj()?")
             .expect("drop_privileges raises the OOM bias");
-        let setuid = body.find("libc::setuid(").expect("drop_privileges calls setuid");
+        let setuid = body
+            .find("libc::SYS_setuid")
+            .expect("drop_privileges calls setuid");
         assert!(
             raise < setuid,
             "drop_privileges must raise the OOM bias before setuid"
@@ -1497,7 +1709,7 @@ mod tests {
     /// A VM the real backend never launched (or whose VMM was reaped) gets no balloon call and no RSS read.
     #[tokio::test]
     async fn balloon_calls_need_a_live_vmm() {
-        let b = FirecrackerBackend::new("/nonexistent/firecracker".into());
+        let b = FirecrackerBackend::new("/nonexistent/firecracker".into(), Confinement::default());
         let e = b.balloon_stats("sbx_0123456789abcdef").await.unwrap_err();
         assert_eq!(e, BalloonErr::NotLive);
         let e = b.balloon_set("sbx_0123456789abcdef", 0).await.unwrap_err();
@@ -1507,6 +1719,81 @@ mod tests {
         #[cfg(target_os = "linux")]
         assert!(rss_mib_of(std::process::id() as i32).is_some_and(|m| m > 0));
         assert_eq!(rss_mib_of(-1), None);
+    }
+
+    /// The API socket's file exists from bind(2) on, but only listen(2) makes it answer.
+    #[tokio::test]
+    async fn the_api_socket_is_ready_once_it_listens_not_once_it_exists() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("fc.sock");
+        // SAFETY: a plain socket(2) whose descriptor is owned right away; sockaddr_un is valid when zeroed, and the
+        // path fits it with its terminating NUL.
+        let fd = unsafe {
+            let fd = OwnedFd::from_raw_fd(libc::socket(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                0,
+            ));
+            let mut a: libc::sockaddr_un = std::mem::zeroed();
+            a.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            let path = sock.to_str().unwrap().as_bytes();
+            assert!(path.len() < a.sun_path.len());
+            for (to, from) in a.sun_path.iter_mut().zip(path) {
+                *to = *from as libc::c_char;
+            }
+            let len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+            assert_eq!(
+                libc::bind(fd.as_raw_fd(), (&a as *const libc::sockaddr_un).cast(), len),
+                0
+            );
+            fd
+        };
+        let (tx, rx) = watch::channel(false);
+        assert!(sock.exists());
+        assert!(!api_sock_ready(&sock, &rx, Duration::from_millis(50)).await);
+        let wait = tokio::spawn({
+            let (sock, rx) = (sock.clone(), rx.clone());
+            async move { api_sock_ready(&sock, &rx, Duration::from_secs(10)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!wait.is_finished());
+        // SAFETY: listen(2) on a descriptor we own.
+        assert_eq!(unsafe { libc::listen(fd.as_raw_fd(), 1) }, 0);
+        assert!(wait.await.unwrap());
+        // A VMM that exits ends the wait at once.
+        tx.send(true).unwrap();
+        let t = std::time::Instant::now();
+        assert!(!api_sock_ready(&d.path().join("none.sock"), &rx, Duration::from_secs(10)).await);
+        assert!(t.elapsed() < Duration::from_secs(5));
+    }
+
+    /// A VMM whose confinement cannot be set up is never spawned, and the error names the path.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_launch_without_its_confinement_fails_closed() {
+        let AbiProbe::Supported(abi) = confinement::detect_landlock_abi() else {
+            return;
+        };
+        let d = tempfile::tempdir().unwrap();
+        let (bin, ran) = (d.path().join("firecracker"), d.path().join("ran"));
+        std::fs::write(&bin, format!("#!/bin/sh\n: >{}\n", ran.display())).unwrap();
+        std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let b = FirecrackerBackend::new(
+            bin,
+            Confinement {
+                landlock: Landlock::Enforced { abi },
+                cgroups: Cgroups::Off,
+            },
+        );
+        let s = VmSpec {
+            kernel: d.path().join("no-vmlinux"),
+            run_dir: d.path().into(),
+            ..spec()
+        };
+        let e = b.launch(&s).await.err().unwrap();
+        assert!(e.contains("landlock") && e.contains("no-vmlinux"), "{e}");
+        assert!(!ran.exists());
     }
 
     /// #554 P2-1: a Content-Length up to usize::MAX is refused as oversized, never added up (no overflow, no panic).

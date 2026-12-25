@@ -78,6 +78,29 @@ pub enum Extent {
     Chunk { sha256: String, raw_len: u32 },
 }
 
+/// What an isolation pass must scrub on a disk besides what every home holds, kept with that disk: it says what earlier
+/// bases of the disk's sandbox had, which its present base knows nothing about.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScrubTargets {
+    /// Directories commands had for their home.
+    #[serde(default)]
+    pub homes: Vec<String>,
+    /// Sign-ins outside a home.
+    #[serde(default)]
+    pub cred_paths: Vec<String>,
+    /// The table of such places that all of those bases were looked through with, the oldest of theirs; 0: not known.
+    /// A daemon with a newer table knows places that are not in these lists.
+    #[serde(default)]
+    pub cred_table_version: u32,
+}
+
+impl ScrubTargets {
+    /// Whether it names no place, whatever the version: no base the disk was on had one.
+    pub fn is_empty(&self) -> bool {
+        self.homes.is_empty() && self.cred_paths.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
     pub schema: u32,
@@ -99,6 +122,9 @@ pub struct Manifest {
     pub zstd_level: i32,
     #[serde(default)]
     pub saved_at: i64,
+    /// Absent in a manifest from before it was kept: nothing.
+    #[serde(default, skip_serializing_if = "ScrubTargets::is_empty")]
+    pub scrub_targets: ScrubTargets,
     pub extents: Vec<Extent>,
 }
 
@@ -270,6 +296,8 @@ pub struct SaveOpts<'a> {
     pub name: &'a str,
     pub base_image: &'a str,
     pub base_sha256: &'a str,
+    /// Kept in the manifest as it is.
+    pub scrub_targets: ScrubTargets,
     pub level: i32,
     /// Refuse (`TooLarge`) once this snapshot's compressed bytes would exceed it.
     pub max_compressed: Option<u64>,
@@ -281,6 +309,9 @@ pub struct SaveOpts<'a> {
     /// only it used are collected right after). `Busy` while the name is pinned by a restore. Without it an existing
     /// name is `Exists`.
     pub replace: bool,
+    /// Called once, right before the commit (every chunk is written by then): an `Err` fails the save, and what an `Ok`
+    /// holds (a lock of the caller's, say) is kept until the manifest is in place.
+    pub commit_guard: Option<&'a (dyn Fn() -> Result<Box<dyn std::any::Any>, SnapError> + Sync)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -1040,6 +1071,7 @@ impl Store {
             total_chunks,
             zstd_level: level,
             saved_at: now(),
+            scrub_targets: opts.scrub_targets.clone(),
             extents,
         };
         let written = written.into_inner().unwrap_or_else(|p| p.into_inner());
@@ -1047,6 +1079,8 @@ impl Store {
         if let Some(hook) = BEFORE_COMMIT.with(|h| h.borrow_mut().take()) {
             hook();
         }
+        // Before the commit lock: the caller's own lock is always the outer one.
+        let _guard = opts.commit_guard.map(|g| g()).transpose()?;
         let released = {
             let _c = self.commit_lock();
             if !opts.replace && (self.get(opts.name)?.is_some() || self.manifest_path(opts.name).exists()) {

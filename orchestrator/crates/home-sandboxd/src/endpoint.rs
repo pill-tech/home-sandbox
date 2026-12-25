@@ -58,9 +58,16 @@
 //! WebSocket carries both its sandbox permit and its connection's listener permit until it closes. Accepted sockets
 //! get TCP keepalive (60 s idle, 15 s interval, 4 probes) so a peer that vanished is reaped.
 //!
-//! Endpoints are idempotent per `(sandbox, port, public)` (the same URL again) and revoked the moment the sandbox
-//! stops, is killed, destroyed, reaped or crashes: the keys are forgotten, public listeners are closed and every
-//! proxied request or WebSocket of that sandbox is aborted.
+//! Endpoints are idempotent per `(sandbox, port, public)` (the same URL again) and live [`ENDPOINT_LIFETIME`]: they
+//! are revoked the moment the sandbox stops, is killed, destroyed, reaped or crashes: the keys are forgotten, public
+//! listeners are closed and every proxied request or WebSocket of that sandbox is aborted.
+//!
+//! **One endpoint can be revoked early** ([`Endpoints::revoke_port`]): its URL key and cookie key are forgotten (or
+//! its public listener closed) and only what was admitted through it is aborted: requests still waiting for the guest
+//! (`403`, never a session cookie), response bodies still streaming (their client connection is closed, so a cut body
+//! never looks complete) and WebSockets. Every endpoint has a cancel channel of its own for that, beside its
+//! sandbox's: the sandbox's other ports, the other visibility of the same port, other sandboxes and the private
+//! listener itself are never touched. Opening it again makes new keys; the old ones stay `403`.
 //!
 //! The certificate is read through [`CertResolver`]: re-read when its file changes (checked at most every 60 s, on a
 //! handshake) and at once on `SIGHUP`, so a `tailscale cert` renewal needs no restart and drops no VM or WebSocket.
@@ -82,15 +89,18 @@ use std::convert::Infallible;
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::task::{ready, Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::net::TcpListener;
-use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{oneshot, watch, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 
-type Body = BoxBody<Bytes, hyper::Error>;
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+type Body = BoxBody<Bytes, BoxError>;
 
 /// How often a handshake may re-stat the certificate files.
 pub const CERT_RECHECK: Duration = Duration::from_secs(60);
@@ -111,6 +121,8 @@ const KEEPALIVE_INTVL_S: libc::c_int = 15;
 const KEEPALIVE_CNT: libc::c_int = 4;
 /// The private endpoints' session cookie (`__Host-`: `Secure`, `Path=/`, host-only).
 pub const SESSION_COOKIE_NAME: &str = "__Host-hsbx_ep";
+/// How long every endpoint lives, as the API reports it: until its sandbox stops (or it is revoked before that).
+pub const ENDPOINT_LIFETIME: &str = "until_stopped";
 
 /// `(cert mtime, cert len, key mtime, key len)` of the files a certificate was loaded from.
 type Stamp = (SystemTime, u64, SystemTime, u64);
@@ -256,6 +268,8 @@ struct Private {
     hash: [u8; 32],
     cookie_key: String,
     cookie_hash: [u8; 32],
+    /// Aborts what this endpoint admitted, and nothing else.
+    cancel: watch::Sender<bool>,
 }
 
 impl Private {
@@ -270,6 +284,7 @@ impl Private {
             cookie_hash: sha256(cookie_key.as_bytes()),
             token,
             cookie_key,
+            cancel: watch::channel(false).0,
         }
     }
 }
@@ -283,6 +298,16 @@ impl fmt::Debug for Private {
 struct Public {
     port: u16,
     task: JoinHandle<()>,
+    /// Aborts this listener's connections and what they carry, and nothing else.
+    cancel: watch::Sender<bool>,
+}
+
+/// What a public listener serves: its endpoint, and that endpoint's own revocation (of this opening, never of a later
+/// one of the same port).
+#[derive(Clone)]
+struct PublicTarget {
+    key: (String, u16),
+    port_cancel: watch::Receiver<bool>,
 }
 
 #[derive(Default)]
@@ -293,7 +318,8 @@ struct Registry {
     by_cookie_hash: HashMap<[u8; 32], (String, u16)>,
     private: HashMap<(String, u16), Private>,
     public: HashMap<(String, u16), Public>,
-    /// One per sandbox with endpoints: dropping (or setting) it aborts every request proxied for it.
+    /// One per sandbox with endpoints: dropping (or setting) it aborts every request proxied for it. Revoking one
+    /// endpoint leaves it (and the tunnel budget) alone.
     cancel: HashMap<String, watch::Sender<bool>>,
     /// One per sandbox with endpoints: its tunnel budget (`MAX_SANDBOX_TUNNELS`), dropped on revoke.
     tunnels: HashMap<String, Arc<Semaphore>>,
@@ -756,9 +782,63 @@ fn empty(status: StatusCode) -> Response<Body> {
     r
 }
 
-/// Ends when the sandbox's endpoints are revoked (the flag is set, or its sender is gone).
+/// Ends when what `rx` watches is revoked (the flag is set, or its sender is gone).
 async fn revoked(mut rx: watch::Receiver<bool>) {
     let _ = rx.wait_for(|v| *v).await;
+}
+
+/// The two revocations that end a request: its whole sandbox's, and its own endpoint's.
+#[derive(Clone)]
+struct Cancels {
+    sandbox_cancel: watch::Receiver<bool>,
+    endpoint_cancel: watch::Receiver<bool>,
+}
+
+impl Cancels {
+    fn is_set(&self) -> bool {
+        *self.sandbox_cancel.borrow() || *self.endpoint_cancel.borrow()
+    }
+
+    /// Ends when either is revoked.
+    async fn revoked(self) {
+        tokio::select! {
+            _ = revoked(self.sandbox_cancel) => {}
+            _ = revoked(self.endpoint_cancel) => {}
+        }
+    }
+}
+
+/// A plain response's body. It holds the request's tunnel permit until it has been sent (or the client went away), and
+/// a body cut short by a revocation ends in an error: its tunnel closing would otherwise read as a complete body.
+struct GuestBody {
+    inner: Incoming,
+    cancels: Cancels,
+    _tunnel: OwnedSemaphorePermit,
+    /// Dropped with the body: nothing is left to cut.
+    _done: oneshot::Sender<()>,
+}
+
+impl hyper::body::Body for GuestBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, BoxError>>> {
+        Poll::Ready(match ready!(Pin::new(&mut self.inner).poll_frame(cx)) {
+            None if self.cancels.is_set() => Some(Err("the endpoint was revoked".into())),
+            f => f.map(|r| r.map_err(Into::into)),
+        })
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
 }
 
 impl Endpoints {
@@ -928,9 +1008,20 @@ impl Endpoints {
             ))
         })?;
         let me = self.clone();
-        let target = key.clone();
+        let (cancel, port_cancel) = watch::channel(false);
+        let target = PublicTarget {
+            key: key.clone(),
+            port_cancel,
+        };
         let task = tokio::spawn(async move { me.accept_loop(listener, Some(target)).await });
-        reg.public.insert(key, Public { port: pub_port, task });
+        reg.public.insert(
+            key,
+            Public {
+                port: pub_port,
+                task,
+                cancel,
+            },
+        );
         Ok(Opened {
             url: format!("https://{host}:{pub_port}"),
             port,
@@ -946,12 +1037,14 @@ impl Endpoints {
             if let Some(p) = reg.private.remove(&k) {
                 reg.by_hash.remove(&p.hash);
                 reg.by_cookie_hash.remove(&p.cookie_hash);
+                let _ = p.cancel.send(true);
             }
         }
         let keys: Vec<(String, u16)> = reg.public.keys().filter(|(i, _)| i == id).cloned().collect();
         for k in keys {
             if let Some(p) = reg.public.remove(&k) {
                 p.task.abort();
+                let _ = p.cancel.send(true);
             }
         }
         if let Some(tx) = reg.cancel.remove(id) {
@@ -960,6 +1053,29 @@ impl Endpoints {
         if let Some(t) = reg.tunnels.remove(id) {
             t.close();
         }
+    }
+
+    /// Forget one endpoint of `id` and abort what it admitted: a private one's two keys, or a public one's listener.
+    /// `false` when it was not open. Nothing else of the sandbox is touched (its other ports, the other visibility of
+    /// this one, its cancel channel and its tunnel budget). The caller holds the sandbox's lock.
+    pub fn revoke_port(&self, id: &str, port: u16, public: bool) -> bool {
+        let key = (id.to_string(), port);
+        let mut reg = self.reg.lock().unwrap_or_else(|p| p.into_inner());
+        if public {
+            let Some(p) = reg.public.remove(&key) else {
+                return false;
+            };
+            p.task.abort();
+            let _ = p.cancel.send(true);
+        } else {
+            let Some(p) = reg.private.remove(&key) else {
+                return false;
+            };
+            reg.by_hash.remove(&p.hash);
+            reg.by_cookie_hash.remove(&p.cookie_hash);
+            let _ = p.cancel.send(true);
+        }
+        true
     }
 
     /// Serve every private endpoint on `listener` (`SBX_ENDPOINT_BIND`; tests bind port 0). The port URLs carry is
@@ -972,7 +1088,7 @@ impl Endpoints {
         tokio::spawn(async move { me.accept_loop(listener, None).await })
     }
 
-    async fn accept_loop(self: Arc<Self>, listener: TcpListener, target: Option<(String, u16)>) {
+    async fn accept_loop(self: Arc<Self>, listener: TcpListener, target: Option<PublicTarget>) {
         let Some(acceptor) = self.acceptor.clone() else {
             return;
         };
@@ -999,34 +1115,43 @@ impl Endpoints {
             tokio::spawn(async move {
                 // The connection's permit: released when the connection ends, unless an upgraded WebSocket takes it
                 // along (its splice outlives this task).
-                let slot: ConnPermit = Arc::new(Mutex::new(Some(permit)));
-                let tls = match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await {
-                    Ok(Ok(t)) => t,
-                    _ => return,
+                let client = Client {
+                    permit: Arc::new(Mutex::new(Some(permit))),
+                    cut: Arc::new(Notify::new()),
                 };
-                // A public listener's connections end with its sandbox's endpoints.
-                let cancel = target.as_ref().map(|(id, _)| me.subscribe(id));
-                let svc_me = me.clone();
-                let svc_slot = slot.clone();
-                let svc = hyper::service::service_fn(move |req| {
-                    let (me, target, slot) = (svc_me.clone(), target.clone(), svc_slot.clone());
-                    async move { Ok::<_, Infallible>(me.handle(req, target, slot).await) }
+                let cut = client.cut.clone();
+                // A public listener's connections end with its endpoint, or its sandbox's endpoints.
+                let cancels = target.as_ref().map(|t| Cancels {
+                    sandbox_cancel: me.subscribe(&t.key.0),
+                    endpoint_cancel: t.port_cancel.clone(),
                 });
-                let conn = hyper::server::conn::http1::Builder::new()
-                    .timer(TokioTimer::new())
-                    .header_read_timeout(HEADER_TIMEOUT)
-                    .serve_connection(TokioIo::new(tls), svc)
-                    .with_upgrades();
-                match cancel {
-                    Some(rx) => {
-                        tokio::select! {
-                            _ = conn => {}
-                            _ = revoked(rx) => {}
-                        }
+                let serve = async move {
+                    let tls = match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await {
+                        Ok(Ok(t)) => t,
+                        _ => return,
+                    };
+                    let svc = hyper::service::service_fn(move |req| {
+                        let (me, target, client) = (me.clone(), target.clone(), client.clone());
+                        async move { Ok::<_, Infallible>(me.handle(req, target, client).await) }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(HEADER_TIMEOUT)
+                        .serve_connection(TokioIo::new(tls), svc)
+                        .with_upgrades()
+                        .await;
+                };
+                let endpoint_revoked = async move {
+                    match cancels {
+                        Some(c) => c.revoked().await,
+                        None => std::future::pending().await,
                     }
-                    None => {
-                        let _ = conn.await;
-                    }
+                };
+                tokio::select! {
+                    biased;
+                    _ = endpoint_revoked => {}
+                    _ = cut.notified() => {}
+                    _ = serve => {}
                 }
             });
         }
@@ -1041,17 +1166,23 @@ impl Endpoints {
         }
     }
 
-    /// Under one lock: the endpoint `find` names, with its sandbox's revocation receiver and tunnel budget (`None`
-    /// when there is no such endpoint, or its sandbox is being revoked).
-    fn admit(&self, find: impl FnOnce(&Registry) -> Option<(String, u16)>) -> Option<Admitted> {
+    /// Under one lock: the endpoint `find` names (with its own revocation receiver), its sandbox's revocation receiver
+    /// and tunnel budget (`None` when there is no such endpoint, or its sandbox is being revoked).
+    fn admit(
+        &self,
+        find: impl FnOnce(&Registry) -> Option<((String, u16), watch::Receiver<bool>)>,
+    ) -> Option<Admitted> {
         let reg = self.reg.lock().unwrap_or_else(|p| p.into_inner());
-        let (id, port) = find(&reg)?;
-        let cancel = reg.cancel.get(&id)?.subscribe();
+        let ((id, port), endpoint_cancel) = find(&reg)?;
+        let sandbox_cancel = reg.cancel.get(&id)?.subscribe();
         let budget = reg.tunnels.get(&id)?.clone();
         Some(Admitted {
             id,
             port,
-            cancel,
+            cancels: Cancels {
+                sandbox_cancel,
+                endpoint_cancel,
+            },
             budget,
         })
     }
@@ -1059,13 +1190,15 @@ impl Endpoints {
     async fn handle(
         self: Arc<Self>,
         mut req: Request<Incoming>,
-        target: Option<(String, u16)>,
-        conn_permit: ConnPermit,
+        target: Option<PublicTarget>,
+        client: Client,
     ) -> Response<Body> {
         // The session cookie a valid `?_token=` hands out with the guest's response (private listener only).
         let mut mint: Option<HeaderValue> = None;
         let admitted = match target {
-            Some(t) => self.admit(|_| Some(t)),
+            // Still open, and as this listener opened it: a connection that outlives its endpoint for a moment is
+            // never served by a later opening of the same port.
+            Some(t) => self.admit(|reg| reg.public.contains_key(&t.key).then_some((t.key, t.port_cancel))),
             None => {
                 // No guest page registers a Service Worker over the origin every private endpoint shares.
                 if req.headers().contains_key("service-worker") {
@@ -1085,8 +1218,9 @@ impl Endpoints {
                         let mut cookie_key = None;
                         let found = self.admit(|reg| {
                             let k = reg.by_hash.get(&hash)?;
-                            cookie_key = Some(reg.private.get(k)?.cookie_key.clone());
-                            Some(k.clone())
+                            let p = reg.private.get(k)?;
+                            cookie_key = Some(p.cookie_key.clone());
+                            Some((k.clone(), p.cancel.subscribe()))
                         });
                         // An unknown `_token` never falls back to a cookie either.
                         let (Some(a), Some(cookie_key)) = (found, cookie_key) else {
@@ -1115,7 +1249,10 @@ impl Endpoints {
                             return empty(StatusCode::FORBIDDEN);
                         };
                         let hash = sha256(&value);
-                        self.admit(|reg| reg.by_cookie_hash.get(&hash).cloned())
+                        self.admit(|reg| {
+                            let k = reg.by_cookie_hash.get(&hash)?;
+                            Some((k.clone(), reg.private.get(k)?.cancel.subscribe()))
+                        })
                     }
                 }
             }
@@ -1123,13 +1260,13 @@ impl Endpoints {
         let Some(Admitted {
             id,
             port,
-            cancel,
+            cancels,
             budget,
         }) = admitted
         else {
             return empty(StatusCode::FORBIDDEN); // unknown, or revoked meanwhile
         };
-        if *cancel.borrow() {
+        if cancels.is_set() {
             return empty(StatusCode::FORBIDDEN);
         }
         // Never hand the guest the proxy's cookie (a browser sends it to every port of the host), nor a URL key in
@@ -1142,28 +1279,38 @@ impl Endpoints {
         };
         let upgrade = strip_hop_by_hop(req.headers_mut());
         let uds = self.run_dir.join(&id).join("vsock.sock");
-        let stream = match vsock::tcp_tunnel(&uds, port).await {
-            Ok(s) => s,
-            Err(TunnelErr::Refused(_)) | Err(TunnelErr::Agent(_)) => return empty(StatusCode::BAD_GATEWAY),
-        };
         let client_up = upgrade.then(|| hyper::upgrade::on(&mut req));
-        let (mut sender, conn) = match hyper::client::conn::http1::Builder::new()
-            .handshake::<_, Incoming>(TokioIo::new(stream))
-            .await
-        {
-            Ok(x) => x,
-            Err(_) => return empty(StatusCode::BAD_GATEWAY),
+        // `None`: the guest could not be reached, or did not answer.
+        let guest = async {
+            let stream = match vsock::tcp_tunnel(&uds, port).await {
+                Ok(s) => s,
+                Err(TunnelErr::Refused(_)) | Err(TunnelErr::Agent(_)) => return None,
+            };
+            let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
+                .handshake::<_, Incoming>(TokioIo::new(stream))
+                .await
+                .ok()?;
+            let ended = cancels.clone().revoked();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = conn.with_upgrades() => {}
+                    _ = ended => {}
+                }
+            });
+            sender.send_request(req).await.ok()
         };
-        let c2 = cancel.clone();
-        tokio::spawn(async move {
-            tokio::select! {
-                _ = conn.with_upgrades() => {}
-                _ = revoked(c2) => {}
-            }
-        });
-        let mut resp = match sender.send_request(req).await {
-            Ok(r) => r,
-            Err(_) => return empty(StatusCode::BAD_GATEWAY),
+        // A dial, an upload or an answer that hangs never outlives the endpoint.
+        let answered = tokio::select! {
+            biased;
+            _ = cancels.clone().revoked() => return empty(StatusCode::FORBIDDEN),
+            r = guest => r,
+        };
+        let Some(mut resp) = answered else {
+            return empty(if cancels.is_set() {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::BAD_GATEWAY
+            });
         };
         // A guest never sets (or overwrites, or clears) the proxy's cookie, `101` included.
         strip_session_set_cookie(resp.headers_mut());
@@ -1172,49 +1319,71 @@ impl Endpoints {
             if let Some(client_up) = client_up {
                 let guest_up = hyper::upgrade::on(&mut resp);
                 // The WebSocket keeps its sandbox tunnel and its client connection's listener permit until it closes.
-                let conn_permit = conn_permit.lock().unwrap_or_else(|p| p.into_inner()).take();
+                let conn_permit = client.permit.lock().unwrap_or_else(|p| p.into_inner()).take();
                 tokio::spawn(async move {
                     let _permits = (tunnel_permit, conn_permit);
-                    let (Ok(c), Ok(g)) = tokio::join!(client_up, guest_up) else {
-                        return;
+                    let splice = async {
+                        let (Ok(c), Ok(g)) = tokio::join!(client_up, guest_up) else {
+                            return;
+                        };
+                        let (mut c, mut g) = (TokioIo::new(c), TokioIo::new(g));
+                        let _ = tokio::io::copy_bidirectional(&mut c, &mut g).await;
                     };
-                    let (mut c, mut g) = (TokioIo::new(c), TokioIo::new(g));
                     tokio::select! {
-                        _ = tokio::io::copy_bidirectional(&mut c, &mut g) => {}
-                        _ = revoked(cancel) => {}
+                        _ = splice => {}
+                        _ = cancels.revoked() => {}
                     }
                 });
-                return resp.map(|b| b.boxed());
+                return resp.map(|b| b.map_err(Into::into).boxed());
             }
         }
         // A `?_token=` request gets its session cookie with any final guest response (2xx, a redirect, a guest 4xx or
-        // 5xx), appended after the guest's own cookies; never on a `101`, never once the sandbox is revoked.
+        // 5xx), appended after the guest's own cookies; never on a `101`, never once the endpoint (or its sandbox)
+        // is revoked.
         if let Some(v) = mint {
-            if !resp.status().is_informational() && !*cancel.borrow() {
+            if !resp.status().is_informational() && !cancels.is_set() {
                 resp.headers_mut().append(SET_COOKIE, v);
             }
         }
-        // A plain response holds its tunnel until its body has been sent (or the client went away).
-        resp.map(move |b| {
-            b.map_frame(move |f| {
-                let _held = &tunnel_permit;
-                f
-            })
+        // A revocation before the body has been sent closes the client's connection (HTTP/1.1: it carries nothing
+        // else meanwhile), so a client that stopped reading cannot keep the tunnel's permit.
+        let (body_done, done) = oneshot::channel();
+        let ended = cancels.clone().revoked();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = done => {}
+                _ = ended => client.cut.notify_one(),
+            }
+        });
+        resp.map(|inner| {
+            GuestBody {
+                inner,
+                cancels,
+                _tunnel: tunnel_permit,
+                _done: body_done,
+            }
             .boxed()
         })
     }
 }
 
-/// What [`Endpoints::admit`] finds: the endpoint, its sandbox's revocation receiver and its tunnel budget.
+/// What [`Endpoints::admit`] finds: the endpoint, its (and its sandbox's) revocation and its sandbox's tunnel budget.
 struct Admitted {
     id: String,
     port: u16,
-    cancel: watch::Receiver<bool>,
+    cancels: Cancels,
     budget: Arc<Semaphore>,
 }
 
-/// A client connection's listener permit, shared with its requests so an upgrade can take it along.
-type ConnPermit = Arc<Mutex<Option<OwnedSemaphorePermit>>>;
+/// What a client connection shares with its requests.
+#[derive(Clone)]
+struct Client {
+    /// Its listener permit: an upgrade takes it along.
+    permit: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
+    /// Closes the connection.
+    cut: Arc<Notify>,
+}
 
 #[cfg(test)]
 mod tests {
@@ -1354,6 +1523,69 @@ mod tests {
         assert!(!shown.contains(&p.token) && !shown.contains(&p.cookie_key));
         let q = Private::new();
         assert!(q.token != p.token && q.cookie_key != p.cookie_key);
+    }
+
+    /// [`Endpoints::revoke_port`] on the registry itself: exactly one `(sandbox, port, visibility)` goes, with both its
+    /// keys and its own cancel channel; every other channel, the sandbox-wide one and the tunnel budget stay.
+    #[tokio::test]
+    async fn revoking_a_port_forgets_exactly_that_endpoint() {
+        let e = crate::tests::env();
+        let ep = &e.mgr.endpoints;
+        let keys = [("sbx_a", 8931), ("sbx_a", 41932), ("sbx_b", 8931)].map(|(i, p)| (i.to_string(), p));
+        let (mut private, mut public, mut whole) = (vec![], vec![], vec![]);
+        {
+            let mut reg = ep.reg.lock().unwrap();
+            for id in ["sbx_a", "sbx_b"] {
+                let tx = watch::channel(false).0;
+                whole.push(tx.subscribe());
+                reg.cancel.insert(id.into(), tx);
+                reg.tunnels.insert(id.into(), Arc::new(Semaphore::new(4)));
+            }
+            for k in &keys {
+                let p = Private::new();
+                private.push(p.cancel.subscribe());
+                reg.by_hash.insert(p.hash, k.clone());
+                reg.by_cookie_hash.insert(p.cookie_hash, k.clone());
+                reg.private.insert(k.clone(), p);
+                let (cancel, rx) = watch::channel(false);
+                public.push(rx);
+                let task = tokio::spawn(std::future::pending());
+                reg.public.insert(
+                    k.clone(),
+                    Public {
+                        port: 1,
+                        task,
+                        cancel,
+                    },
+                );
+            }
+        }
+        let set = |rx: &[watch::Receiver<bool>]| rx.iter().map(|r| *r.borrow()).collect::<Vec<_>>();
+        assert!(!ep.revoke_port("sbx_a", 80, false) && !ep.revoke_port("sbx_c", 8931, true));
+        assert!(ep.revoke_port("sbx_a", 8931, false));
+        assert!(!ep.revoke_port("sbx_a", 8931, false), "already gone");
+        assert_eq!(set(&private), [true, false, false]);
+        assert_eq!(set(&public), [false; 3]);
+        assert!(ep.revoke_port("sbx_a", 8931, true));
+        assert_eq!(set(&private), [true, false, false]);
+        assert_eq!(set(&public), [true, false, false]);
+        assert_eq!(set(&whole), [false; 2]);
+        {
+            let reg = ep.reg.lock().unwrap();
+            assert_eq!((reg.by_hash.len(), reg.by_cookie_hash.len()), (2, 2));
+            assert!(!reg
+                .by_hash
+                .values()
+                .chain(reg.by_cookie_hash.values())
+                .any(|k| *k == keys[0]));
+            assert_eq!((reg.cancel.len(), reg.tunnels.len()), (2, 2));
+        }
+        // The whole sandbox: its remaining endpoints' own channels too, never another sandbox's.
+        ep.revoke("sbx_a");
+        assert_eq!(set(&private), [true, true, false]);
+        assert_eq!(set(&public), [true, true, false]);
+        assert_eq!(set(&whole), [true, false]);
+        assert_eq!(ep.counts(), (1, 1));
     }
 
     #[test]

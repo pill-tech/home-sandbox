@@ -47,6 +47,10 @@ CORE_PATHS = (
     "orchestrator/crates/sbx-http-bridge",
     "orchestrator/crates/hsbx",
     "api/openapi.yaml",
+    # The clients made from it, and the agent skill.
+    "sdk",
+    "skills",
+    "scripts/generate-sdks.py",
     # OSS Phase 3 (docs/oss-phase3-spec.md 2.5C): the installers, generic bases, release pipeline, docs and licenses.
     "guest/bases/base.Dockerfile",
     "guest/bases/dev.Dockerfile",
@@ -66,6 +70,7 @@ CORE_PATHS = (
     "docs/quickstart.md",
     "docs/install-existing-host.md",
     "docs/install-bare-metal.md",
+    "docs/benchmarks.md",
     "LICENSE-APACHE",
     "LICENSE-MIT",
     "NOTICE",

@@ -197,7 +197,7 @@ extern "C" fn on_signal(sig: libc::c_int) {
 
 /// Caught signals as bytes on a non-blocking pipe: poll [`SigPipe::fd`], then [`SigPipe::drain`]. While it lives the
 /// signals it was made for are caught (with `SA_RESTART`, so blocking calls elsewhere are not cut short); dropping it
-/// puts the default dispositions back.
+/// puts the default dispositions back. A SIGHUP this process was started to ignore (`nohup`) stays ignored throughout.
 pub struct SigPipe {
     rd: RawFd,
     wr: RawFd,
@@ -212,7 +212,9 @@ impl SigPipe {
             return Err(io::Error::last_os_error());
         }
         SIG_WR.store(fds[1], Ordering::SeqCst);
-        for &s in sigs {
+        let mut sigs = sigs.to_vec();
+        sigs.retain(|&s| s != libc::SIGHUP || !is_ignored(s));
+        for &s in &sigs {
             // SAFETY: a zeroed sigaction with our handler, SA_RESTART and an empty mask is a valid disposition; the
             // handler only loads an atomic and calls write(2).
             unsafe {
@@ -226,7 +228,7 @@ impl SigPipe {
         Ok(SigPipe {
             rd: fds[0],
             wr: fds[1],
-            sigs: sigs.to_vec(),
+            sigs,
         })
     }
 
@@ -248,14 +250,33 @@ impl SigPipe {
         }
         out
     }
-}
 
-impl Drop for SigPipe {
-    fn drop(&mut self) {
+    /// Puts the default dispositions back, then gives the signals caught until then: none falls in between.
+    pub fn close(self) -> Vec<libc::c_int> {
+        self.restore();
+        self.drain()
+    }
+
+    fn restore(&self) {
         for &s in &self.sigs {
             // SAFETY: restoring the default disposition.
             unsafe { libc::signal(s, libc::SIG_DFL) };
         }
+    }
+}
+
+/// Whether `sig` is ignored right now.
+fn is_ignored(sig: libc::c_int) -> bool {
+    // SAFETY: sigaction(2) without a new action only writes the current one into the struct we own.
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(sig, std::ptr::null(), &mut sa) == 0 && sa.sa_sigaction == libc::SIG_IGN
+    }
+}
+
+impl Drop for SigPipe {
+    fn drop(&mut self) {
+        self.restore();
         SIG_WR.store(-1, Ordering::SeqCst);
         // SAFETY: closing the two descriptors this pipe owns.
         unsafe {
@@ -297,6 +318,10 @@ mod tests {
         assert_ne!(ready[0] & libc::POLLIN, 0);
         assert_eq!(p.drain(), vec![libc::SIGUSR2]);
         assert!(p.drain().is_empty());
+        // Closing gives what was caught and not yet drained.
+        // SAFETY: raising a signal we still catch.
+        unsafe { libc::raise(libc::SIGUSR2) };
+        assert_eq!(p.close(), vec![libc::SIGUSR2]);
     }
 
     #[test]

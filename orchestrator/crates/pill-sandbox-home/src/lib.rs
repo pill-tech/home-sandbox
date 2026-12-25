@@ -1,16 +1,23 @@
 //! Home Sandbox as a Pill sandbox provider.
 //!
 //! `pill-sandbox-home` speaks the Pill Sandbox Plugin API v1 with the v1.1 additions (`endpoint`, `resume`, warm
-//! bases, `create --from` / `--inbound` / `--isolated`; Pill's `docs/pill-sandbox-plugin-spec.md`, this repository's
-//! `docs/pill-integration.md`) over home-sandboxd's HTTP/WebSocket API: one command per call, one JSON object on
+//! bases, `create --from` / `--inbound` / `--isolated`), v1.2 sizing (`describe`'s `resources`, `create --size` /
+//! `--vcpu` / `--ram-gb`) and v1.4 endpoint revocation (`endpoint-revoke`, `endpoint`'s `lifetime`); see Pill's
+//! `docs/pill-sandbox-plugin-spec.md` and this repository's `docs/pill-integration.md`. It talks to home-sandboxd's
+//! HTTP/WebSocket API: one command per call, one JSON object on
 //! stdout, `{"error": {"code", "message"}}` with a non-zero exit for anything that did not work (2: bad arguments or
 //! input, 3: unsupported, 1: everything else).
 //!
 //! Its token comes from `PILL_SANDBOX_CREDENTIAL` (else `HOME_SANDBOX_TOKEN`): a bare token, or `{"url","token"}`
-//! packed into the one secret. It is never read from disk and never printed: every output is scrubbed of the raw
+//! packed into the one secret (with an optional, non-secret `"default_image"`). The secret is never read from disk and never printed: every output is scrubbed of the raw
 //! credential, the token and any `_token=` URL key (any case, percent-encoded too), panics included. Pill owns
-//! failover: an unreachable, paused or full host is refused fast (`unavailable` within the 350 ms connect timeout,
+//! failover: an unreachable, paused or full host is refused fast (`unavailable` within the connect timeout,
 //! `provider_paused`, `capacity_exhausted`), never retried elsewhere here.
+//!
+//! Settings a provider may give beside the credential: `PILL_SANDBOX_HOME_CONNECT_MS`, the connect timeout (350 ms
+//! unless set, at most 5000 for a host across a WAN), `PILL_SANDBOX_HOME_DEFAULT_IMAGE`, the `default_image` of a
+//! credential that names none, and `PILL_SANDBOX_HOME_HEAVY_ONLY` (`1` or `true`), a provider without endpoints and warm
+//! bases.
 
 pub mod exec;
 pub mod http;
@@ -36,6 +43,15 @@ pub const ISOLATE_SCRUB_EXTRA: &[&str] = &[".pill"];
 /// ... all but the `pill-node` the hub staged into `.pill/bin` for a warm base, kept only as a real directory (without
 /// it the guest falls back to the EROFS base's older `/usr/local/bin/pill-node`).
 pub const ISOLATE_PRESERVE: &[&str] = &[".pill/bin"];
+/// The base `--image default` (or a size alone) boots, unless the packed credential names a `default_image` or
+/// [`DEFAULT_IMAGE_VAR`] does.
+pub const DEFAULT_IMAGE: &str = "generic";
+/// The `default_image` of a credential that names none (a bare token, or a packed one without it).
+pub const DEFAULT_IMAGE_VAR: &str = "PILL_SANDBOX_HOME_DEFAULT_IMAGE";
+/// The connect timeout in milliseconds ([`connect_timeout`]).
+pub const CONNECT_VAR: &str = "PILL_SANDBOX_HOME_CONNECT_MS";
+/// Whether the provider only runs heavy jobs ([`Env::heavy_only`]).
+pub const HEAVY_ONLY_VAR: &str = "PILL_SANDBOX_HOME_HEAVY_ONLY";
 /// The folder `exec` runs in and `sync` copies back.
 pub const WORK_DIR: &str = "/workspace";
 /// `--inbound` modes, as Pill's boat model has them (#77 #8): `home-only` (the tightest: no public endpoint, while the
@@ -150,13 +166,45 @@ pub struct Env {
     pub credential: Option<String>,
     pub token: Option<String>,
     pub url: String,
+    /// The base `--image default` boots, when the credential ([`Credential::default_image`]) or else
+    /// [`DEFAULT_IMAGE_VAR`] names one ([`default_image_or`]).
+    pub default_image: Result<Option<String>, String>,
     pub poll: Duration,
     pub overall: Duration,
     pub create_wait: Duration,
     pub resume_wait: Duration,
     pub save_wait: Duration,
     pub command: Duration,
+    /// TCP connect timeout ([`connect_timeout`]).
     pub connect: Duration,
+    /// [`HEAVY_ONLY_VAR`] is `1` or `true`: this provider only runs heavy jobs, so `describe` offers no endpoints and no
+    /// warm bases, and `endpoint`, `endpoint-revoke` and `warm` are `unsupported`.
+    pub heavy_only: bool,
+}
+
+/// [`CONNECT_VAR`]'s connect timeout: at most [`http::MAX_CONNECT_TIMEOUT`], and [`http::CONNECT_TIMEOUT`] when it is
+/// unset, empty, `0` or not a whole number (so never zero, which std refuses).
+pub fn connect_timeout(raw: Option<&str>) -> Duration {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .map_or(http::CONNECT_TIMEOUT, Duration::from_millis)
+        .min(http::MAX_CONNECT_TIMEOUT)
+}
+
+/// The credential's `default_image`, else [`DEFAULT_IMAGE_VAR`]'s (`raw`, trimmed; empty is unset). What the credential
+/// says wins, an invalid name included. An invalid name in the variable is an `Err` as well, refused the same way
+/// (`bad_credential`): a heavy-job host never quietly boots `generic`.
+pub fn default_image_or(
+    credential: Result<Option<String>, String>,
+    raw: Option<&str>,
+) -> Result<Option<String>, String> {
+    match (credential, raw.map(str::trim).filter(|s| !s.is_empty())) {
+        (Ok(None), Some(s)) if image_name(s) => Ok(Some(s.to_owned())),
+        (Ok(None), Some(_)) => Err(format!(
+            "{DEFAULT_IMAGE_VAR} is not a base name ([a-z0-9][a-z0-9._-]*, no size)"
+        )),
+        (credential, _) => credential,
+    }
 }
 
 /// The seconds pill gives the whole call (`PILL_SANDBOX_TIMEOUT_S`), when it gives a number of them.
@@ -176,8 +224,21 @@ pub fn within_call(wait: Duration, call_s: Option<u64>) -> Duration {
     }
 }
 
-/// The URL and token of a credential: a bare token, or `{"url": "http://...", "token": "..."}`.
-pub fn parse_credential(raw: &str, url_var: Option<&str>) -> Result<(String, String), String> {
+/// What a credential holds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Credential {
+    pub url: String,
+    pub token: String,
+    /// The base `--image default` (or a size alone) boots, when the packed credential names one (`None`:
+    /// [`DEFAULT_IMAGE_VAR`]'s, else [`DEFAULT_IMAGE`]). Naming one, `generic` included, also leaves the size of an
+    /// unsized create to that host's home-sandboxd ([`create_body`]). `Err` (why) for one that is not a base name: every
+    /// call that needs the daemon is then refused (`bad_credential`), with the token still known, so still redacted.
+    pub default_image: Result<Option<String>, String>,
+}
+
+/// A credential: a bare token, or `{"url": "http://...", "token": "...", "default_image": "heavy-ci"}` (`url` and
+/// `default_image` optional).
+pub fn parse_credential(raw: &str, url_var: Option<&str>) -> Result<Credential, String> {
     let t = raw.trim();
     if t.starts_with('{') {
         let v: Value =
@@ -191,9 +252,25 @@ pub fn parse_credential(raw: &str, url_var: Option<&str>) -> Result<(String, Str
             .map(str::to_owned)
             .or_else(|| url_var.map(str::to_owned))
             .unwrap_or_else(|| DEFAULT_URL.into());
-        return Ok((url, token.to_string()));
+        let default_image = match &v["default_image"] {
+            Value::Null => Ok(None),
+            Value::String(s) if s.is_empty() => Ok(None),
+            Value::String(s) if image_name(s) => Ok(Some(s.clone())),
+            _ => Err(
+                "the packed credential's \"default_image\" is not a base name ([a-z0-9][a-z0-9._-]*, no size)".into(),
+            ),
+        };
+        return Ok(Credential {
+            url,
+            token: token.to_string(),
+            default_image,
+        });
     }
-    Ok((url_var.unwrap_or(DEFAULT_URL).to_string(), t.to_string()))
+    Ok(Credential {
+        url: url_var.unwrap_or(DEFAULT_URL).to_string(),
+        token: t.to_string(),
+        default_image: Ok(None),
+    })
 }
 
 impl Env {
@@ -217,25 +294,40 @@ impl Env {
         };
         let credential = var(CREDENTIAL_VAR).or_else(|| var(KEY_VAR));
         let url_var = var("HOME_SANDBOX_URL");
-        let (url, token) = match credential
+        let (url, token, default_image) = match credential
             .as_deref()
             .map(|c| parse_credential(c, url_var.as_deref()))
         {
-            Some(Ok((u, t))) => (u, Some(t)),
-            _ => (url_var.clone().unwrap_or_else(|| DEFAULT_URL.into()), None),
+            Some(Ok(c)) => (c.url, Some(c.token), c.default_image),
+            _ => (
+                url_var.clone().unwrap_or_else(|| DEFAULT_URL.into()),
+                None,
+                Ok(None),
+            ),
         };
         Env {
             credential,
             token,
             url,
+            default_image: default_image_or(default_image, var(DEFAULT_IMAGE_VAR).as_deref()),
             poll: millis("PILL_SANDBOX_HOME_POLL_MS", 250),
             overall: millis("PILL_SANDBOX_HOME_DEADLINE_MS", OVERALL_MS),
             create_wait: wait("PILL_SANDBOX_HOME_CREATE_WAIT_MS", CREATE_WAIT_MS, CREATE_WAIT_MS),
             resume_wait: wait("PILL_SANDBOX_HOME_RESUME_WAIT_MS", RESUME_WAIT_MS, OVERALL_MS),
             save_wait: wait("PILL_SANDBOX_HOME_SAVE_WAIT_MS", SAVE_WAIT_MS, OVERALL_MS),
             command: within_call(millis("PILL_SANDBOX_HOME_COMMAND_MS", COMMAND_MS), call_s),
-            connect: millis("PILL_SANDBOX_HOME_CONNECT_MS", 350).min(http::CONNECT_TIMEOUT),
+            connect: connect_timeout(var(CONNECT_VAR).as_deref()),
+            heavy_only: var(HEAVY_ONLY_VAR).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
         }
+    }
+
+    /// The base the packed credential (else [`DEFAULT_IMAGE_VAR`]) names for `--image default`, or `bad_credential` when
+    /// it names an invalid one.
+    pub fn default_image(&self) -> Result<Option<&str>, Fail> {
+        self.default_image
+            .as_ref()
+            .map(Option::as_deref)
+            .map_err(|m| Fail::new(1, "bad_credential", m))
     }
 
     pub fn api(&self) -> Result<Api, Fail> {
@@ -256,6 +348,7 @@ impl Env {
                 ))
             }
         };
+        self.default_image()?;
         let mut api = Api::new(&self.url, &token).map_err(|m| Fail::new(1, "bad_credential", m))?;
         api.connect = self.connect;
         Ok(api)
@@ -422,7 +515,7 @@ pub fn inbound_mode(mode: &str) -> Result<&'static str, Fail> {
     })
 }
 
-/// Every size `--image` takes, alone or as `<base>:<size>`.
+/// Every size `--size` and `--image` take (`--image` alone or as `<base>:<size>`).
 pub const SIZES: [&str; 7] = ["micro", "thread", "small", "default", "medium", "large", "xlarge"];
 
 /// `(vcpu, mem_mib, disk_gib)` of a size. Phase 5: pill's `default` (warm-base staging and cloud agent threads) and its
@@ -432,9 +525,58 @@ pub fn preset(size: &str) -> Option<(u32, u32, u32)> {
     match size {
         "micro" => Some((1, 1024, 8)),
         "default" | "thread" | "small" => Some((2, 2048, 16)),
-        "medium" => Some((4, 8192, 32)),
-        "large" => Some((8, 16384, 64)),
-        "xlarge" => Some((16, 32768, 64)),
+        "medium" => Some((4, 8192, MEDIUM_DISK_GIB)),
+        "large" => Some((8, 16384, LARGE_DISK_GIB)),
+        "xlarge" => Some((16, 32768, XLARGE_DISK_GIB)),
+        _ => None,
+    }
+}
+
+/// The sizes `describe` lists, smallest first ([`SIZES`] without `thread`, an alias of `default` kept for `create`).
+const LISTED_SIZES: [&str; 6] = ["micro", "small", "default", "medium", "large", "xlarge"];
+/// The most `--vcpu` and `--ram-gb` take: home-sandboxd's own per-VM bounds.
+pub const MAX_VCPU: u32 = 16;
+pub const MAX_RAM_GB: u32 = 32;
+/// The largest sparse upper home-sandboxd takes (its `DISK_GIB` ceiling): no size may ask for more.
+pub const MAX_DISK_GIB: u32 = 256;
+/// The sparse uppers of `medium`, `large` and `xlarge`, also what `--ram-gb` gets from their RAM on ([`disk_for`]).
+/// `large`: a Rust workspace's test build peaked at 91 GiB. home-sandboxd admits a live upper at its whole cap, so a
+/// bigger one costs a small pool concurrent sandboxes (docs/pill-integration.md, section 3, *Disk*).
+const MEDIUM_DISK_GIB: u32 = 32;
+const LARGE_DISK_GIB: u32 = 112;
+const XLARGE_DISK_GIB: u32 = 128;
+const _: () = assert!(
+    MEDIUM_DISK_GIB < LARGE_DISK_GIB && LARGE_DISK_GIB < XLARGE_DISK_GIB && XLARGE_DISK_GIB <= MAX_DISK_GIB
+);
+
+/// A size by its name.
+fn size_name(s: &str) -> Result<&'static str, Fail> {
+    SIZES.into_iter().find(|k| *k == s).ok_or_else(|| {
+        Fail::invalid_input(format!(
+            "unknown size `{}`",
+            s.chars().take(20).collect::<String>()
+        ))
+    })
+}
+
+/// `--vcpu` / `--ram-gb`: a whole number from 1 to `most`, digits only (no sign).
+fn whole(name: &str, raw: &str, most: u32) -> Result<u32, Fail> {
+    match raw.parse::<u32>() {
+        Ok(n) if (1..=most).contains(&n) && !raw.starts_with('+') => Ok(n),
+        _ => Err(Fail::invalid_input(format!(
+            "`{name}` is a whole number from 1 to {most}, not `{}`",
+            raw.chars().take(20).collect::<String>()
+        ))),
+    }
+}
+
+/// The sparse upper a sandbox of `mem_mib` gets when no size says one: that of the largest size with no more RAM, from
+/// `medium` up (`None`: home-sandboxd's default).
+fn disk_for(mem_mib: u32) -> Option<u32> {
+    match mem_mib {
+        32_768.. => Some(XLARGE_DISK_GIB),
+        16_384.. => Some(LARGE_DISK_GIB),
+        8_192.. => Some(MEDIUM_DISK_GIB),
         _ => None,
     }
 }
@@ -449,25 +591,18 @@ fn image_name(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-'))
 }
 
-/// `--image`: pill's `default` (or a size alone) is the `generic` base at that size; `<base>:<size>` both; any other
-/// name a base at home-sandboxd's default size (size `None`). `default` gives `("generic", Some("default"))`: a fresh
-/// sandbox gets the `default` preset, while `create --from` reads `Some("default")` as no size asked: the warm base
-/// fixes the disk and home-sandboxd's own defaults (2 vCPU / 2048 MiB) give CPU and RAM.
-pub fn plan_image(image: &str) -> Result<(String, Option<&'static str>), Fail> {
+/// `--image`: pill's `default` (or a size alone) is the `default_image` base at that size; `<base>:<size>` both; any
+/// other name a base at home-sandboxd's default size (size `None`). `default` gives `Some("default")`: a fresh
+/// sandbox gets the `default` preset (unless a `default_image` is named: [`create_body`]), while
+/// `create --from` reads `Some("default")` as no size asked: the warm base fixes the disk and home-sandboxd's own
+/// defaults (2 vCPU / 2048 MiB unless its `SBX_DEFAULT_*` say otherwise) give CPU and RAM.
+pub fn plan_image(image: &str, default_image: &str) -> Result<(String, Option<&'static str>), Fail> {
     let (base, size) = match image.split_once(':') {
         Some((b, s)) => (b, Some(s)),
-        None if preset(image).is_some() => ("generic", Some(image)),
+        None if preset(image).is_some() => (default_image, Some(image)),
         None => (image, None),
     };
-    let size = match size {
-        Some(s) => Some(SIZES.into_iter().find(|k| *k == s).ok_or_else(|| {
-            Fail::invalid_input(format!(
-                "unknown size `{}`",
-                s.chars().take(20).collect::<String>()
-            ))
-        })?),
-        None => None,
-    };
+    let size = size.map(size_name).transpose()?;
     if !image_name(base) {
         return Err(Fail::invalid_input(format!(
             "`--image` names a base ([a-z0-9][a-z0-9._-]*), not `{}`",
@@ -480,16 +615,45 @@ pub fn plan_image(image: &str) -> Result<(String, Option<&'static str>), Fail> {
 /// What `create` is given besides its image and thread.
 #[derive(Debug, Clone, Default)]
 pub struct CreateOpts {
+    /// The base named for `--image default` ([`Env::default_image`]; `None`: [`DEFAULT_IMAGE`]).
+    pub default_image: Option<String>,
     pub project: Option<String>,
     pub ttl_s: Option<u64>,
     pub from: Option<String>,
     pub inbound: Option<&'static str>,
     pub isolated: bool,
+    /// v1.2 sizing: `--size` (one of [`SIZES`]), `--vcpu` and `--ram-gb`.
+    pub size: Option<&'static str>,
+    pub vcpu: Option<u32>,
+    pub ram_gb: Option<u32>,
+}
+
+/// The size asked: `--size`, else the image's. An image that names another size than `--size` is refused, except
+/// pill's `default`, which asks for none (`--image default --size xlarge` is what the hub sends for a heavy job that
+/// names no image).
+fn asked_size(image: Option<&'static str>, flag: Option<&'static str>) -> Result<Option<&'static str>, Fail> {
+    match (image, flag) {
+        (Some(i), Some(f)) if i != f && i != "default" => Err(Fail::invalid_input(format!(
+            "`--image` asks for size `{i}` and `--size` for `{f}`"
+        ))),
+        _ => Ok(flag.or(image)),
+    }
 }
 
 /// The body `create` sends home-sandboxd.
+///
+/// The hub sends `--image default` and no size for a job that asks for none. Without a `default_image` (the
+/// credential's or [`DEFAULT_IMAGE_VAR`]'s) that is the `default` preset. With one, the provider is a host with its own
+/// defaults (a heavy-job host), so an unsized create sends only what was asked and home-sandboxd's `SBX_DEFAULT_*` give
+/// the rest.
 pub fn create_body(image: &str, thread: &str, opts: &CreateOpts) -> Result<Value, Fail> {
-    let (base, size) = plan_image(image)?;
+    let host_sizes = opts.default_image.is_some();
+    let (base, image_size) = plan_image(image, opts.default_image.as_deref().unwrap_or(DEFAULT_IMAGE))?;
+    let size = match asked_size(image_size, opts.size)? {
+        Some("default") if host_sizes && image == "default" && opts.size.is_none() => None,
+        size => size,
+    };
+    let mem_mib = opts.ram_gb.map(|g| g * 1024);
     let mut body = Map::new();
     body.insert("thread".into(), json!(thread));
     if let Some(p) = opts.project.as_deref().filter(|p| !p.is_empty()) {
@@ -497,22 +661,30 @@ pub fn create_body(image: &str, thread: &str, opts: &CreateOpts) -> Result<Value
     }
     match &opts.from {
         Some(from) => {
-            // A warm base fixes its own disk; an explicit size other than pill's `default` sets CPU and RAM. Only a
-            // warm base (#77 #15): `--from generic` is `not_found`, never the plain EROFS base of that name.
+            // A warm base fixes its own disk; an explicit size other than pill's `default` sets CPU and RAM, and so do
+            // `--vcpu` / `--ram-gb`. Only a warm base (#77 #15): `--from generic` is `not_found`, never the plain EROFS
+            // base of that name.
             body.insert("image".into(), json!(from));
             body.insert("warm_only".into(), json!(true));
-            if let Some((cpu, mem, _)) = size.filter(|s| *s != "default").and_then(preset) {
-                body.insert("vcpu".into(), json!(cpu));
-                body.insert("mem_mib".into(), json!(mem));
-            }
+            let preset = size.filter(|s| *s != "default").and_then(preset);
+            insert_some(&mut body, "vcpu", opts.vcpu.or(preset.map(|p| p.0)));
+            insert_some(&mut body, "mem_mib", mem_mib.or(preset.map(|p| p.1)));
         }
         None => {
             body.insert("image".into(), json!(base));
-            if let Some((cpu, mem, disk)) = size.and_then(preset) {
-                body.insert("vcpu".into(), json!(cpu));
-                body.insert("mem_mib".into(), json!(mem));
-                body.insert("disk_gib".into(), json!(disk));
-            }
+            let preset = size.and_then(preset);
+            // `--ram-gb` picks the disk where no real size does: alone, or over `default` (never below its 16 GiB).
+            let disk = match (preset, size) {
+                (Some((_, _, disk)), Some("default")) => Some(mem_mib.and_then(disk_for).unwrap_or(disk)),
+                (Some((_, _, disk)), _) => Some(disk),
+                // On a host with its own defaults, never a disk that may be smaller than its `SBX_DEFAULT_DISK_GIB`
+                // (64 GiB on the heavy-job tier).
+                (None, _) if host_sizes => mem_mib.and_then(disk_for).filter(|d| *d >= LARGE_DISK_GIB),
+                (None, _) => mem_mib.and_then(disk_for),
+            };
+            insert_some(&mut body, "vcpu", opts.vcpu.or(preset.map(|p| p.0)));
+            insert_some(&mut body, "mem_mib", mem_mib.or(preset.map(|p| p.1)));
+            insert_some(&mut body, "disk_gib", disk);
         }
     }
     if let Some(t) = opts.ttl_s {
@@ -531,6 +703,12 @@ pub fn create_body(image: &str, thread: &str, opts: &CreateOpts) -> Result<Value
     // refuses unknown body fields (`deny_unknown_fields`), and an explicit `false` would turn every create during a
     // plugin-first rollout into a 400 (#664 P1-3).
     Ok(Value::Object(body))
+}
+
+fn insert_some(body: &mut Map<String, Value>, key: &str, value: Option<u32>) {
+    if let Some(v) = value {
+        body.insert(key.into(), json!(v));
+    }
 }
 
 /// The spec's state for one of home-sandboxd's.
@@ -603,13 +781,20 @@ pub fn base_item(w: &Value) -> Option<Value> {
     Some(Value::Object(item))
 }
 
-/// The handshake: no network, no key needed.
-pub fn describe() -> Value {
+/// The handshake: no network, no key needed. `heavy_only` ([`Env::heavy_only`]): no endpoints and no warm bases.
+pub fn describe(heavy_only: bool) -> Value {
+    let sizes: Vec<Value> = LISTED_SIZES
+        .iter()
+        .filter_map(|name| {
+            preset(name).map(|(vcpu, mem, _)| json!({"name": name, "vcpu": vcpu, "ram_gb": mem / 1024}))
+        })
+        .collect();
+    let (default_vcpu, default_mem, _) = preset("default").unwrap_or_default();
     json!({
         "api": 1,
         "name": "Home Sandbox",
         "secrets": [KEY_VAR],
-        "create": ["project", "ttl", "from", "inbound", "isolated"],
+        "create": ["project", "ttl", "from", "inbound", "isolated", "size", "vcpu", "ram_gb"],
         "fields": {
             "active_count": true,
             "live_sandboxes": true,
@@ -618,15 +803,25 @@ pub fn describe() -> Value {
             "age": true,
             "resources": true,
             "stop_action": true,
-            "warm_bases": true
+            "warm_bases": !heavy_only
         },
         // v1.1: outside `fields`, which a v1 hub checks against the fields it knows. `closed_inbound`: the
         // tightest `inbound` mode this provider offers (home-sandboxd's `home-only`), which the hub uses for
         // non-owner and isolated sandboxed threads.
         "capabilities": {
-            "endpoint": true,
+            "endpoint": !heavy_only,
+            // v1.4: `endpoint-revoke`.
+            "endpoint_revoke": !heavy_only,
             "resume": true,
             "closed_inbound": "home-only"
+        },
+        // v1.2: what `create --size` / `--vcpu` / `--ram-gb` take, sizes smallest first.
+        "resources": {
+            "sizes": sizes,
+            "max_vcpu": MAX_VCPU,
+            "max_ram_gb": MAX_RAM_GB,
+            "default_vcpu": default_vcpu,
+            "default_ram_gb": default_mem / 1024
         }
     })
 }
@@ -695,26 +890,41 @@ fn no_more(rest: &[String], what: &str) -> Result<(), Fail> {
     }
 }
 
+/// `-- <id> --port <p> [--public]`, the options before `--` or after the id.
+fn endpoint_args<'a>(args: &'a [String], what: &str) -> Result<(&'a str, u16, bool), Fail> {
+    let (before, id, more) = after_dashes(args, what)?;
+    let opts: Vec<String> = before.iter().chain(more).cloned().collect();
+    let (valued, public) = flag(&opts, "--public")?;
+    let given = options(&valued, &["--port"])?;
+    let raw = option(&given, "--port").ok_or_else(|| Fail::usage(format!("`{what}` needs `--port <p>`")))?;
+    Ok((id, port(raw)?, public))
+}
+
 /// Runs one command; `exec` streams through `io`.
 pub fn run(args: &[String], env: &Env, io: &mut exec::Io) -> Result<Done, Fail> {
     let Some(command) = args.first() else {
         return Err(Fail::usage(
             "name a command: describe, count, list, create, status, exec, sync, stop, kill, destroy, endpoint, \
-             resume or warm",
+             endpoint-revoke, resume or warm",
         ));
     };
     let rest = &args[1..];
     match command.as_str() {
-        "describe" => Ok(Done::Json(describe())),
+        "describe" => Ok(Done::Json(describe(env.heavy_only))),
+        // What `describe` does not declare is refused, whatever its arguments, before anything is sent.
+        "warm" | "endpoint" | "endpoint-revoke" if env.heavy_only => Err(Fail::new(
+            3,
+            "unsupported",
+            format!("`{command}` is off: this provider only runs heavy jobs ({HEAVY_ONLY_VAR})"),
+        )),
         "warm" => warm(rest, env),
         "endpoint" => {
-            let (before, id, more) = after_dashes(rest, "endpoint")?;
-            let opts: Vec<String> = before.iter().chain(more).cloned().collect();
-            let (valued, public) = flag(&opts, "--public")?;
-            let given = options(&valued, &["--port"])?;
-            let port =
-                port(option(&given, "--port").ok_or_else(|| Fail::usage("`endpoint` needs `--port <p>`"))?)?;
+            let (id, port, public) = endpoint_args(rest, command)?;
             endpoint(&env.api()?, env, id, port, public).map(Done::Json)
+        }
+        "endpoint-revoke" => {
+            let (id, port, public) = endpoint_args(rest, command)?;
+            endpoint_revoke(&env.api()?, env, id, port, public).map(Done::Json)
         }
         "resume" => {
             let (before, id, more) = after_dashes(rest, "resume")?;
@@ -734,7 +944,17 @@ pub fn run(args: &[String], env: &Env, io: &mut exec::Io) -> Result<Done, Fail> 
             let (valued, isolated) = flag(rest, "--isolated")?;
             let given = options(
                 &valued,
-                &["--image", "--thread", "--project", "--ttl", "--from", "--inbound"],
+                &[
+                    "--image",
+                    "--thread",
+                    "--project",
+                    "--ttl",
+                    "--from",
+                    "--inbound",
+                    "--size",
+                    "--vcpu",
+                    "--ram-gb",
+                ],
             )?;
             let image = option(&given, "--image").ok_or_else(|| Fail::usage("`create` needs `--image`"))?;
             let thread =
@@ -756,11 +976,19 @@ pub fn run(args: &[String], env: &Env, io: &mut exec::Io) -> Result<Done, Fail> 
                 .transpose()?;
             let inbound = option(&given, "--inbound").map(inbound_mode).transpose()?;
             let opts = CreateOpts {
+                default_image: env.default_image()?.map(str::to_owned),
                 project: option(&given, "--project").map(str::to_owned),
                 ttl_s,
                 from,
                 inbound,
                 isolated,
+                size: option(&given, "--size").map(size_name).transpose()?,
+                vcpu: option(&given, "--vcpu")
+                    .map(|v| whole("--vcpu", v, MAX_VCPU))
+                    .transpose()?,
+                ram_gb: option(&given, "--ram-gb")
+                    .map(|g| whole("--ram-gb", g, MAX_RAM_GB))
+                    .transpose()?,
             };
             let body = create_body(image, thread, &opts)?;
             create(&env.api()?, env, &body).map(Done::Json)
@@ -1006,15 +1234,50 @@ pub fn destroy(api: &Api, env: &Env, id: &str) -> Result<Value, Fail> {
     Ok(json!({ "id": id, "state": "destroyed" }))
 }
 
+/// The error of an endpoint call, scrubbed of any URL key.
+fn endpoint_fail(e: ApiError) -> Fail {
+    let f = Fail::from(e);
+    Fail {
+        message: redact_url_tokens(&f.message),
+        ..f
+    }
+}
+
+/// An endpoint's `lifetime` as home-sandboxd reports it (`until_stopped` from one that predates it).
+fn lifetime_of(got: &Value) -> Result<&str, Fail> {
+    match got.get("lifetime") {
+        None => Ok("until_stopped"),
+        Some(Value::String(s)) if (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_graphic()) => {
+            Ok(s)
+        }
+        Some(_) => Err(Fail::new(
+            1,
+            "bad_answer",
+            "home-sandboxd gave the endpoint a `lifetime` that is not a short word",
+        )),
+    }
+}
+
+/// An endpoint's `expires_at`, when home-sandboxd gives it one.
+fn expires_at_of(got: &Value) -> Result<Option<u64>, Fail> {
+    match got.get("expires_at") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_u64().filter(|t| *t > 0).map(Some).ok_or_else(|| {
+            Fail::new(
+                1,
+                "bad_answer",
+                "home-sandboxd gave the endpoint an `expires_at` that is not a positive whole number",
+            )
+        }),
+    }
+}
+
 /// `endpoint`: an HTTPS URL for guest `port`. Private unless `public`: the URL then carries its key (`?_token=`), so
-/// it is printed on stdout alone and every error is scrubbed of it.
+/// it is printed on stdout alone and every error is scrubbed of it. v1.4: with its `lifetime`, and its `expires_at`
+/// if it has one.
 pub fn endpoint(api: &Api, env: &Env, id: &str, port: u16, public: bool) -> Result<Value, Fail> {
     let d = Deadline::within(env.overall, "endpoint");
     let body = json!({ "port": port, "public": public });
-    let scrub = |f: Fail| Fail {
-        message: redact_url_tokens(&f.message),
-        ..f
-    };
     let (_, got) = api
         .call(
             "POST",
@@ -1022,7 +1285,7 @@ pub fn endpoint(api: &Api, env: &Env, id: &str, port: u16, public: bool) -> Resu
             Some(&body),
             d.request_within(FAST_CHANGE)?,
         )
-        .map_err(|e| scrub(e.into()))?;
+        .map_err(endpoint_fail)?;
     let url = got.get("url").and_then(Value::as_str).unwrap_or("");
     if !url.starts_with("https://")
         || url.contains(char::is_whitespace)
@@ -1045,7 +1308,36 @@ pub fn endpoint(api: &Api, env: &Env, id: &str, port: u16, public: bool) -> Resu
             format!("home-sandboxd did not open port {port} of {id} privately: its URL is not handed on"),
         ));
     }
-    Ok(json!({ "url": url, "port": port, "public": !private }))
+    let mut out = json!({ "url": url, "port": port, "public": !private, "lifetime": lifetime_of(&got)? });
+    if let Some(t) = expires_at_of(&got)? {
+        out["expires_at"] = t.into();
+    }
+    Ok(out)
+}
+
+/// v1.4 `endpoint-revoke`: closes the private (or, with `public`, the public) endpoint of guest `port` before its
+/// sandbox stops, and no other. Idempotent: `was_open` says whether there was one.
+pub fn endpoint_revoke(api: &Api, env: &Env, id: &str, port: u16, public: bool) -> Result<Value, Fail> {
+    let d = Deadline::within(env.overall, "endpoint-revoke");
+    let query = if public { "?public=true" } else { "" };
+    let (_, got) = api
+        .call(
+            "DELETE",
+            &format!("{}/endpoints/{port}{query}", sandbox_path(id)),
+            None,
+            d.request_within(FAST_CHANGE)?,
+        )
+        .map_err(endpoint_fail)?;
+    match (got.get("revoked"), got.get("was_open")) {
+        (Some(Value::Bool(true)), Some(Value::Bool(was_open))) => {
+            Ok(json!({ "port": port, "public": public, "revoked": true, "was_open": was_open }))
+        }
+        _ => Err(Fail::new(
+            1,
+            "bad_answer",
+            format!("home-sandboxd did not say that port {port} of {id} is revoked"),
+        )),
+    }
 }
 
 /// A sandbox's `error` from GET, as `: <first 300 chars>` (empty without one).

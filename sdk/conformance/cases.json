@@ -1,0 +1,2100 @@
+{
+  "about": [
+    "The cases every SDK and hsbx must pass, judged by run.py against mock_server.py.",
+    "call: the method, as Python names it, with args by name; `sb.` is a handle on the sandbox `on` (default work).",
+    "expect: the result, or its events. An object may hold more keys than named here, a list no more items. {\"$b64\"}: bytes.",
+    "error: what is raised. type `invalid`: refused before any request; `other`: the caller's own exception.",
+    "requests: exactly what the daemon must have been sent; left out, not looked at. take: leave the stream after so many events.",
+    "client: options of this case's client. body: what the block of client.sandbox does instead of an exec.",
+    "cli: the same through hsbx, as a command (argv) or an MCP tool (mcp), with its own requests where they differ; no_cli: why not."
+  ],
+  "cases": [
+    {
+      "name": "health",
+      "call": "client.health",
+      "expect": {"ok": true, "version": "1.1.0", "fs_type": "btrfs", "mem_admittable_mib": null},
+      "requests": [{"method": "GET", "path": "/v1/health", "query": [], "accept": "application/json"}],
+      "cli": {"mcp": "health", "arguments": {}, "result": {"ok": true, "version": "1.1.0"}}
+    },
+    {
+      "name": "metrics are text",
+      "call": "client.metrics",
+      "expect": "# TYPE home_sandbox_sandboxes gauge\nhome_sandbox_sandboxes{state=\"running\"} 1\n# EOF\n",
+      "requests": [{"method": "GET", "path": "/metrics", "query": [], "accept": "application/openmetrics-text"}],
+      "no_cli": "hsbx has no command for it"
+    },
+    {
+      "name": "create waits until it runs",
+      "call": "client.sandboxes.create",
+      "args": {
+        "base": "dev",
+        "name": "fresh",
+        "vcpu": 2,
+        "mem_mib": 2048,
+        "disk_gib": 20,
+        "labels": {"team": "a"},
+        "persistent": true,
+        "ttl_s": 600,
+        "inbound": "open"
+      },
+      "expect": {"id": "sbx_00000000000000c1"},
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/sandboxes",
+          "query": [],
+          "json": {
+            "image": "dev",
+            "name": "fresh",
+            "vcpu": 2,
+            "mem_mib": 2048,
+            "disk_gib": 20,
+            "labels": {"team": "a"},
+            "persistent": true,
+            "ttl_s": 600,
+            "inbound": "open"
+          },
+          "content_type": "application/json"
+        },
+        {"method": "GET", "path": "/v1/sandboxes/sbx_00000000000000c1", "query": []},
+        {"method": "GET", "path": "/v1/sandboxes/sbx_00000000000000c1", "query": []}
+      ],
+      "cli": {
+        "argv": [
+          "create",
+          "--base",
+          "dev",
+          "--name",
+          "fresh",
+          "--vcpu",
+          "2",
+          "--mem",
+          "2048",
+          "--disk",
+          "20",
+          "--label",
+          "team=a",
+          "--persistent",
+          "--ttl",
+          "600",
+          "--inbound",
+          "open",
+          "--wait"
+        ],
+        "exit": 0,
+        "json": {"id": "sbx_00000000000000c1", "state": "running", "name": "fresh", "labels": {"team": "a"}}
+      }
+    },
+    {
+      "name": "create without waiting, on the default base",
+      "call": "client.sandboxes.create",
+      "args": {"wait": false},
+      "expect": {"id": "sbx_00000000000000c1"},
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/sandboxes",
+          "query": [],
+          "json": {"image": "dev"},
+          "content_type": "application/json"
+        }
+      ],
+      "cli": {
+        "mcp": "sandbox_create",
+        "arguments": {"wait": false},
+        "result": {"id": "sbx_00000000000000c1", "state": "starting"}
+      }
+    },
+    {
+      "name": "create from a warm base, isolated",
+      "call": "client.sandboxes.create",
+      "args": {
+        "from_warm": "deps",
+        "isolated": true,
+        "isolate_scrub_extra": [".cache/x"],
+        "isolate_preserve": [".cache/x/y"],
+        "thread": "t-1",
+        "project": "p",
+        "wait": false
+      },
+      "expect": {"id": "sbx_00000000000000c1"},
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/sandboxes",
+          "query": [],
+          "json": {
+            "image": "deps",
+            "warm_only": true,
+            "isolated": true,
+            "isolate_scrub_extra": [".cache/x"],
+            "isolate_preserve": [".cache/x/y"],
+            "thread": "t-1",
+            "project": "p"
+          },
+          "content_type": "application/json"
+        }
+      ],
+      "cli": {
+        "argv": ["create", "--from", "deps", "--isolated"],
+        "exit": 0,
+        "json": {"id": "sbx_00000000000000c1"},
+        "requests": [
+          {
+            "method": "POST",
+            "path": "/v1/sandboxes",
+            "query": [],
+            "json": {"image": "deps", "warm_only": true, "isolated": true},
+            "content_type": "application/json"
+          }
+        ]
+      }
+    },
+    {
+      "name": "base and from_warm exclude each other",
+      "call": "client.sandboxes.create",
+      "args": {"base": "dev", "from_warm": "deps"},
+      "error": {"type": "invalid"},
+      "requests": [],
+      "cli": {"argv": ["create", "--base", "dev", "--from", "deps"], "exit": 2, "error": {"code": "bad_args"}}
+    },
+    {
+      "name": "a sandbox that fails to boot",
+      "call": "client.sandboxes.create",
+      "args": {"base": "crashy"},
+      "error": {"type": "HomeSandboxError", "message_has": "the guest exited"},
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/sandboxes",
+          "query": [],
+          "json": {"image": "crashy"},
+          "content_type": "application/json"
+        },
+        {"method": "GET", "path": "/v1/sandboxes/sbx_00000000000000c1", "query": []},
+        {"method": "GET", "path": "/v1/sandboxes/sbx_00000000000000c1", "query": []}
+      ],
+      "cli": {"argv": ["create", "--base", "crashy", "--wait"], "exit": 1, "error": {"code": "sandbox_failed"}}
+    },
+    {
+      "name": "the block's sandbox is destroyed after it",
+      "call": "client.sandbox",
+      "args": {"base": "dev", "labels": {"job": "1"}},
+      "expect": {"id": "sbx_00000000000000c1", "stdout": "hi\n"},
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/sandboxes",
+          "query": [],
+          "json": {"image": "dev", "labels": {"job": "1"}},
+          "content_type": "application/json"
+        },
+        {"method": "GET", "path": "/v1/sandboxes/sbx_00000000000000c1", "query": []},
+        {"method": "GET", "path": "/v1/sandboxes/sbx_00000000000000c1", "query": []},
+        {
+          "method": "POST",
+          "path": "/v1/sandboxes/sbx_00000000000000c1/exec",
+          "query": [],
+          "json": {"cmd": ["echo", "hi"]},
+          "content_type": "application/json"
+        },
+        {"method": "DELETE", "path": "/v1/sandboxes/sbx_00000000000000c1", "query": []}
+      ],
+      "cli": {
+        "argv": ["run", "--base", "dev", "--", "echo", "hi"],
+        "exit": 0,
+        "text": true,
+        "stdout": "hi\n",
+        "requests": [
+          {
+            "method": "POST",
+            "path": "/v1/sandboxes",
+            "query": [],
+            "json": {"image": "dev"},
+            "content_type": "application/json"
+          },
+          {"method": "GET", "path": "/v1/sandboxes/sbx_00000000000000c1", "query": []},
+          {"method": "GET", "path": "/v1/sandboxes/sbx_00000000000000c1", "query": []},
+          {
+            "method": "POST",
+            "path": "/v1/sandboxes/sbx_00000000000000c1/exec",
+            "query": [],
+            "json": {"cmd": ["echo", "hi"], "env": {}},
+            "content_type": "application/json"
+          },
+          {"method": "DELETE", "path": "/v1/sandboxes/sbx_00000000000000c1", "query": []}
+        ]
+      }
+    },
+    {
+      "name": "keep leaves the block's sandbox",
+      "call": "client.sandbox",
+      "args": {"base": "dev", "keep": true},
+      "expect": {"id": "sbx_00000000000000c1"},
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/sandboxes",
+          "query": [],
+          "json": {"image": "dev"},
+          "content_type": "application/json"
+        },
+        {"method": "GET", "path": "/v1/sandboxes/sbx_00000000000000c1", "query": []},
+        {"method": "GET", "path": "/v1/sandboxes/sbx_00000000000000c1", "query": []},
+        {
+          "method": "POST",
+          "path": "/v1/sandboxes/sbx_00000000000000c1/exec",
+          "query": [],
+          "json": {"cmd": ["echo", "hi"]},
+          "content_type": "application/json"
+        }
+      ],
+      "cli": {
+        "argv": ["run", "--keep", "--base", "dev", "--", "echo", "hi"],
+        "exit": 0,
+        "text": true,
+        "stdout": "hi\n",
+        "requests": [
+          {
+            "method": "POST",
+            "path": "/v1/sandboxes",
+            "query": [],
+            "json": {"image": "dev"},
+            "content_type": "application/json"
+          },
+          {"method": "GET", "path": "/v1/sandboxes/sbx_00000000000000c1", "query": []},
+          {"method": "GET", "path": "/v1/sandboxes/sbx_00000000000000c1", "query": []},
+          {
+            "method": "POST",
+            "path": "/v1/sandboxes/sbx_00000000000000c1/exec",
+            "query": [],
+            "json": {"cmd": ["echo", "hi"], "env": {}},
+            "content_type": "application/json"
+          }
+        ]
+      }
+    },
+    {
+      "name": "an exception in the block still destroys the sandbox",
+      "call": "client.sandbox",
+      "args": {"base": "dev"},
+      "body": "raise",
+      "error": {"type": "other", "message_has": "from the block"},
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/sandboxes",
+          "query": [],
+          "json": {"image": "dev"},
+          "content_type": "application/json"
+        },
+        {"method": "GET", "path": "/v1/sandboxes/sbx_00000000000000c1", "query": []},
+        {"method": "GET", "path": "/v1/sandboxes/sbx_00000000000000c1", "query": []},
+        {"method": "DELETE", "path": "/v1/sandboxes/sbx_00000000000000c1", "query": []}
+      ],
+      "no_cli": "about the SDKs' own behaviour"
+    },
+    {
+      "name": "a failed cleanup does not hide the block's exception",
+      "call": "client.sandbox",
+      "args": {"base": "dev"},
+      "body": "persist-and-raise",
+      "error": {"type": "other", "message_has": "from the block"},
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/sandboxes",
+          "query": [],
+          "json": {"image": "dev"},
+          "content_type": "application/json"
+        },
+        {"method": "GET", "path": "/v1/sandboxes/sbx_00000000000000c1", "query": []},
+        {"method": "GET", "path": "/v1/sandboxes/sbx_00000000000000c1", "query": []},
+        {
+          "method": "PATCH",
+          "path": "/v1/sandboxes/sbx_00000000000000c1",
+          "query": [],
+          "json": {"persistent": true},
+          "content_type": "application/json"
+        },
+        {"method": "DELETE", "path": "/v1/sandboxes/sbx_00000000000000c1", "query": []}
+      ],
+      "no_cli": "about the SDKs' own behaviour"
+    },
+    {
+      "name": "a sandbox the block destroyed itself is no error",
+      "call": "client.sandbox",
+      "args": {"base": "dev"},
+      "body": "delete",
+      "expect": {"id": "sbx_00000000000000c1"},
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/sandboxes",
+          "query": [],
+          "json": {"image": "dev"},
+          "content_type": "application/json"
+        },
+        {"method": "GET", "path": "/v1/sandboxes/sbx_00000000000000c1", "query": []},
+        {"method": "GET", "path": "/v1/sandboxes/sbx_00000000000000c1", "query": []},
+        {"method": "DELETE", "path": "/v1/sandboxes/sbx_00000000000000c1", "query": []},
+        {"method": "DELETE", "path": "/v1/sandboxes/sbx_00000000000000c1", "query": []}
+      ],
+      "no_cli": "about the SDKs' own behaviour"
+    },
+    {
+      "name": "a block whose sandbox never runs leaves nothing",
+      "call": "client.sandbox",
+      "args": {"base": "crashy"},
+      "error": {"type": "HomeSandboxError"},
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/sandboxes",
+          "query": [],
+          "json": {"image": "crashy"},
+          "content_type": "application/json"
+        },
+        {"method": "GET", "path": "/v1/sandboxes/sbx_00000000000000c1", "query": []},
+        {"method": "GET", "path": "/v1/sandboxes/sbx_00000000000000c1", "query": []},
+        {"method": "DELETE", "path": "/v1/sandboxes/sbx_00000000000000c1", "query": []}
+      ],
+      "cli": {"argv": ["run", "--base", "crashy", "--", "echo", "hi"], "exit": 1, "error": {"code": "sandbox_failed"}}
+    },
+    {
+      "name": "get by name",
+      "call": "client.sandboxes.get",
+      "args": {"sandbox": "work"},
+      "expect": {
+        "id": "sbx_00000000000000aa",
+        "name": "work",
+        "state": "running",
+        "labels": {"team": "a", "note": "k=v & more"},
+        "error": null
+      },
+      "requests": [{"method": "GET", "path": "/v1/sandboxes/work", "query": []}],
+      "cli": {
+        "mcp": "sandbox_get",
+        "arguments": {"sandbox": "work"},
+        "result": {"id": "sbx_00000000000000aa", "state": "running"}
+      }
+    },
+    {
+      "name": "list with every filter",
+      "call": "client.sandboxes.list",
+      "args": {
+        "state": "running",
+        "persistent": false,
+        "base": "dev",
+        "name": "work",
+        "labels": {"team": "a", "note": "k=v & more"},
+        "limit": 5,
+        "cursor": "sbx_0"
+      },
+      "expect": {"sandboxes": [{"id": "sbx_00000000000000aa"}], "next": null},
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v1/sandboxes",
+          "query": [
+            ["state", "running"],
+            ["persistent", "false"],
+            ["base", "dev"],
+            ["name", "work"],
+            ["label", "team=a"],
+            ["label", "note=k=v & more"],
+            ["limit", "5"],
+            ["cursor", "sbx_0"]
+          ]
+        }
+      ],
+      "cli": {
+        "mcp": "sandbox_list",
+        "arguments": {
+          "state": "running",
+          "persistent": false,
+          "base": "dev",
+          "name": "work",
+          "labels": {"team": "a", "note": "k=v & more"},
+          "limit": 5,
+          "cursor": "sbx_0"
+        },
+        "result": {"sandboxes": [{"id": "sbx_00000000000000aa"}], "next": null}
+      }
+    },
+    {
+      "name": "list pages",
+      "call": "client.sandboxes.list",
+      "args": {"limit": 1},
+      "expect": {"sandboxes": [{"id": "sbx_00000000000000aa"}], "next": "sbx_00000000000000aa"},
+      "requests": [{"method": "GET", "path": "/v1/sandboxes", "query": [["limit", "1"]]}],
+      "cli": {
+        "argv": ["ls", "--label", "team=a"],
+        "exit": 0,
+        "json": {"sandboxes": [{"id": "sbx_00000000000000aa"}]},
+        "requests": [{"method": "GET", "path": "/v1/sandboxes", "query": [["limit", "500"], ["label", "team=a"]]}]
+      }
+    },
+    {
+      "name": "count",
+      "call": "client.sandboxes.count",
+      "expect": {"active": 1, "stopped": 1, "persistent": 1, "ephemeral": 1, "max_vms": 12, "resume_max_vms": 14},
+      "requests": [{"method": "GET", "path": "/v1/sandboxes/count", "query": []}],
+      "cli": {"mcp": "sandbox_count", "arguments": {}, "result": {"active": 1, "max_vms": 12}}
+    },
+    {
+      "name": "update what is given",
+      "call": "client.sandboxes.update",
+      "args": {"sandbox": "work", "persistent": true, "labels": {"team": "b"}},
+      "expect": {"id": "sbx_00000000000000aa", "persistent": true, "labels": {"team": "b"}},
+      "requests": [
+        {
+          "method": "PATCH",
+          "path": "/v1/sandboxes/work",
+          "query": [],
+          "json": {"persistent": true, "labels": {"team": "b"}},
+          "content_type": "application/json"
+        }
+      ],
+      "cli": {
+        "mcp": "sandbox_update",
+        "arguments": {"sandbox": "work", "persistent": true, "labels": {"team": "b"}},
+        "result": {"id": "sbx_00000000000000aa", "persistent": true}
+      }
+    },
+    {
+      "name": "update clears with null",
+      "call": "sb.update",
+      "args": {"ttl_s": null, "name": null},
+      "expect": {"ttl_s": null, "name": null},
+      "requests": [
+        {
+          "method": "PATCH",
+          "path": "/v1/sandboxes/work",
+          "query": [],
+          "json": {"ttl_s": null, "name": null},
+          "content_type": "application/json"
+        }
+      ],
+      "cli": {
+        "mcp": "sandbox_update",
+        "arguments": {"sandbox": "work", "ttl_s": null, "name": null},
+        "result": {"name": null}
+      }
+    },
+    {
+      "name": "stop",
+      "call": "client.sandboxes.stop",
+      "args": {"sandbox": "work"},
+      "expect": {"id": "sbx_00000000000000aa", "state": "stopped"},
+      "requests": [{"method": "POST", "path": "/v1/sandboxes/work/stop", "query": []}],
+      "cli": {"argv": ["stop", "work"], "exit": 0, "json": {"id": "sbx_00000000000000aa", "state": "stopped"}}
+    },
+    {
+      "name": "kill",
+      "call": "sb.kill",
+      "expect": {"id": "sbx_00000000000000aa", "state": "stopped"},
+      "requests": [{"method": "POST", "path": "/v1/sandboxes/work/kill", "query": []}],
+      "cli": {"argv": ["kill", "work"], "exit": 0, "json": {"id": "sbx_00000000000000aa", "state": "stopped"}}
+    },
+    {
+      "name": "resume waits until it runs",
+      "call": "client.sandboxes.resume",
+      "args": {"sandbox": "keeper"},
+      "expect": {"id": "sbx_00000000000000ab", "state": "running", "persistent": true},
+      "requests": [
+        {"method": "POST", "path": "/v1/sandboxes/keeper/resume", "query": []},
+        {"method": "GET", "path": "/v1/sandboxes/sbx_00000000000000ab", "query": []},
+        {"method": "GET", "path": "/v1/sandboxes/sbx_00000000000000ab", "query": []}
+      ],
+      "cli": {"argv": ["resume", "keeper", "--wait"], "exit": 0, "json": {"id": "sbx_00000000000000ab", "state": "running"}}
+    },
+    {
+      "name": "resume without waiting",
+      "call": "sb.resume",
+      "args": {"wait": false},
+      "on": "keeper",
+      "expect": {"id": "sbx_00000000000000ab", "state": "starting"},
+      "requests": [{"method": "POST", "path": "/v1/sandboxes/keeper/resume", "query": []}],
+      "cli": {
+        "mcp": "sandbox_resume",
+        "arguments": {"sandbox": "keeper", "wait": false},
+        "result": {"id": "sbx_00000000000000ab", "state": "starting"}
+      }
+    },
+    {
+      "name": "rebase its workspace",
+      "call": "client.sandboxes.rebase",
+      "args": {"sandbox": "keeper", "to": "docker"},
+      "expect": {
+        "id": "sbx_00000000000000ab",
+        "base": "docker",
+        "previous_base": "dev",
+        "mode": "workspace_only",
+        "rebased": true
+      },
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/sandboxes/keeper/rebase",
+          "query": [],
+          "json": {"target_base": "docker", "mode": "workspace_only"},
+          "content_type": "application/json"
+        }
+      ],
+      "cli": {
+        "argv": ["rebase", "keeper", "--to", "docker"],
+        "exit": 0,
+        "json": {"base": "docker", "mode": "workspace_only"}
+      }
+    },
+    {
+      "name": "rebase in place",
+      "call": "sb.rebase",
+      "args": {"to": "docker", "in_place": true},
+      "on": "keeper",
+      "expect": {"mode": "in_place"},
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/sandboxes/keeper/rebase",
+          "query": [],
+          "json": {"target_base": "docker", "mode": "in_place"},
+          "content_type": "application/json"
+        }
+      ],
+      "cli": {"argv": ["rebase", "keeper", "--to", "docker", "--in-place"], "exit": 0, "json": {"mode": "in_place"}}
+    },
+    {
+      "name": "delete needs force for a persistent sandbox",
+      "call": "client.sandboxes.delete",
+      "args": {"sandbox": "keeper"},
+      "error": {"type": "ConflictError", "status": 409, "code": "persistent_sandbox"},
+      "requests": [{"method": "DELETE", "path": "/v1/sandboxes/keeper", "query": []}],
+      "cli": {"argv": ["destroy", "keeper"], "exit": 4, "error": {"code": "persistent_sandbox", "status": 409}}
+    },
+    {
+      "name": "delete with force",
+      "call": "sb.delete",
+      "args": {"force": true},
+      "on": "keeper",
+      "expect": {"id": "sbx_00000000000000ab", "state": "destroyed"},
+      "requests": [{"method": "DELETE", "path": "/v1/sandboxes/keeper", "query": [["force", "true"]]}],
+      "cli": {
+        "mcp": "sandbox_delete",
+        "arguments": {"sandbox": "keeper", "force": true},
+        "result": {"id": "sbx_00000000000000ab", "state": "destroyed"}
+      }
+    },
+    {
+      "name": "bulk kill",
+      "call": "client.sandboxes.bulk_kill",
+      "args": {"labels": {"team": "a"}, "states": ["running"], "force": true},
+      "expect": {"dry_run": false, "matched": 1, "killed_count": 1, "killed": ["sbx_00000000000000aa"], "failed": []},
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/sandboxes/bulk-kill",
+          "query": [],
+          "json": {"labels": {"team": "a"}, "states": ["running"], "force": true},
+          "content_type": "application/json"
+        }
+      ],
+      "no_cli": "deliberately not an MCP tool; this hsbx has no command for it"
+    },
+    {
+      "name": "bulk kill, dry",
+      "call": "client.sandboxes.bulk_kill",
+      "args": {"labels": {"team": "a"}, "dry_run": true},
+      "expect": {"dry_run": true, "would_kill": ["sbx_00000000000000aa"], "killed": []},
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/sandboxes/bulk-kill",
+          "query": [],
+          "json": {"labels": {"team": "a"}, "dry_run": true},
+          "content_type": "application/json"
+        }
+      ],
+      "no_cli": "deliberately not an MCP tool; this hsbx has no command for it"
+    },
+    {
+      "name": "bulk kill without a label is refused here",
+      "call": "client.sandboxes.bulk_kill",
+      "args": {"labels": {}},
+      "error": {"type": "invalid"},
+      "requests": [],
+      "no_cli": "about the SDKs' own behaviour"
+    },
+    {
+      "name": "exec",
+      "call": "sb.exec",
+      "args": {"cmd": ["echo", "a b", "c"]},
+      "expect": {
+        "exit_code": 0,
+        "stdout": {"$b64": "YSBiIGMK"},
+        "stderr": {"$b64": ""},
+        "stdout_text": "a b c\n",
+        "timed_out": false,
+        "exec_id": null
+      },
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/sandboxes/work/exec",
+          "query": [],
+          "json": {"cmd": ["echo", "a b", "c"]},
+          "content_type": "application/json",
+          "accept": "application/x-ndjson"
+        }
+      ],
+      "cli": {
+        "argv": ["exec", "work", "--", "echo", "a b", "c"],
+        "exit": 0,
+        "text": true,
+        "stdout": "a b c\n",
+        "requests": [
+          {
+            "method": "POST",
+            "path": "/v1/sandboxes/work/exec",
+            "query": [],
+            "json": {"cmd": ["echo", "a b", "c"], "env": {}},
+            "content_type": "application/json",
+            "accept": "application/x-ndjson"
+          }
+        ]
+      }
+    },
+    {
+      "name": "exec keeps its streams apart, bytes as they are",
+      "call": "sb.exec",
+      "args": {"cmd": ["mixed"]},
+      "expect": {"exit_code": 3, "stdout_text": "héllo wörld\n", "stderr": {"$b64": "d2Fybjog/wo="}, "stderr_text": "warn: �\n"},
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/sandboxes/work/exec",
+          "query": [],
+          "json": {"cmd": ["mixed"]},
+          "content_type": "application/json"
+        }
+      ],
+      "cli": {
+        "argv": ["exec", "work", "--", "mixed"],
+        "exit": 3,
+        "text": true,
+        "stdout": "héllo wörld\n",
+        "requests": [
+          {
+            "method": "POST",
+            "path": "/v1/sandboxes/work/exec",
+            "query": [],
+            "json": {"cmd": ["mixed"], "env": {}},
+            "content_type": "application/json"
+          }
+        ]
+      }
+    },
+    {
+      "name": "exec with an environment, a directory and stdin",
+      "call": "sb.exec",
+      "args": {"cmd": ["env"], "env": {"A": "1"}, "cwd": "/tmp", "stdin": "in"},
+      "expect": {"stdout_text": "{\"cwd\": \"/tmp\", \"env\": {\"A\": \"1\"}}"},
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/sandboxes/work/exec",
+          "query": [],
+          "json": {"cmd": ["env"], "env": {"A": "1"}, "cwd": "/tmp", "stdin_b64": "aW4="},
+          "content_type": "application/json"
+        }
+      ],
+      "cli": {
+        "mcp": "sandbox_exec",
+        "arguments": {"sandbox": "work", "cmd": ["env"], "env": {"A": "1"}, "cwd": "/tmp", "stdin": "in", "timeout_s": 9},
+        "result": {"exit_code": 0, "stdout": "{\"cwd\": \"/tmp\", \"env\": {\"A\": \"1\"}}"},
+        "requests": [
+          {
+            "method": "POST",
+            "path": "/v1/sandboxes/work/exec",
+            "query": [],
+            "json": {"cmd": ["env"], "env": {"A": "1"}, "cwd": "/tmp", "stdin_b64": "aW4=", "timeout_s": 9},
+            "content_type": "application/json"
+          }
+        ]
+      }
+    },
+    {
+      "name": "exec past its limit",
+      "call": "sb.exec",
+      "args": {"cmd": ["sleep"], "timeout_s": 1},
+      "expect": {"exit_code": 137, "timed_out": true},
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/sandboxes/work/exec",
+          "query": [],
+          "json": {"cmd": ["sleep"], "timeout_s": 1},
+          "content_type": "application/json"
+        }
+      ],
+      "cli": {
+        "mcp": "sandbox_exec",
+        "arguments": {"sandbox": "work", "cmd": ["sleep"], "timeout_s": 1},
+        "result": {"exit_code": 137, "timed_out": true},
+        "requests": [
+          {
+            "method": "POST",
+            "path": "/v1/sandboxes/work/exec",
+            "query": [],
+            "json": {"cmd": ["sleep"], "env": {}, "timeout_s": 1},
+            "content_type": "application/json"
+          }
+        ]
+      }
+    },
+    {
+      "name": "an error in the stream fails the exec",
+      "call": "sb.exec",
+      "args": {"cmd": ["lost"]},
+      "error": {"type": "ApiError", "status": 0, "code": "agent_lost", "message": "the guest agent went away"},
+      "cli": {"argv": ["exec", "work", "--", "lost"], "exit": 1, "error": {"code": "agent_lost"}}
+    },
+    {
+      "name": "a stream cut off fails the exec",
+      "call": "sb.exec",
+      "args": {"cmd": ["cut"]},
+      "error": {"type": "ConnectionError"},
+      "cli": {"argv": ["exec", "work", "--", "cut"], "exit": 1, "error": {"code": "exec_lost"}}
+    },
+    {
+      "name": "a stream that ends without its last event fails the exec",
+      "call": "sb.exec",
+      "args": {"cmd": ["cut", "cleanly"]},
+      "error": {"type": "ConnectionError"},
+      "cli": {"argv": ["exec", "work", "--", "cut", "cleanly"], "exit": 1, "error": {"code": "exec_lost"}}
+    },
+    {
+      "name": "a command is a list of words",
+      "call": "sb.exec",
+      "args": {"cmd": "echo hi"},
+      "error": {"type": "invalid"},
+      "requests": [],
+      "cli": {"mcp": "sandbox_exec", "arguments": {"sandbox": "work", "cmd": "echo hi"}, "rpc_error": -32602, "requests": []}
+    },
+    {
+      "name": "exec in a stopped sandbox",
+      "call": "sb.exec",
+      "args": {"cmd": ["echo"]},
+      "on": "keeper",
+      "error": {"type": "ConflictError", "status": 409, "code": "not_running"},
+      "cli": {"argv": ["exec", "keeper", "--", "echo"], "exit": 4, "error": {"code": "not_running"}}
+    },
+    {
+      "name": "exec_stream gives every event",
+      "call": "sb.exec_stream",
+      "args": {"cmd": ["mixed"]},
+      "expect": [
+        {"type": "stdout", "data": {"$b64": "aMM="}},
+        {"type": "stderr", "data": {"$b64": "d2Fybjog/wo="}},
+        {"type": "stdout", "data": {"$b64": "qWxsbyB3w7ZybGQK"}},
+        {"type": "later-addition"},
+        {"type": "exit", "code": 3, "timed_out": false}
+      ],
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/sandboxes/work/exec",
+          "query": [],
+          "json": {"cmd": ["mixed"]},
+          "content_type": "application/json"
+        }
+      ],
+      "cli": {
+        "argv": ["exec", "work", "--", "mixed"],
+        "exit": 3,
+        "lines": [
+          {"type": "stdout"},
+          {"type": "stderr"},
+          {"type": "stdout"},
+          {"type": "later-addition"},
+          {"type": "exit", "code": 3}
+        ],
+        "requests": [
+          {
+            "method": "POST",
+            "path": "/v1/sandboxes/work/exec",
+            "query": [],
+            "json": {"cmd": ["mixed"], "env": {}},
+            "content_type": "application/json"
+          }
+        ]
+      }
+    },
+    {
+      "name": "exec_stream gives the error event",
+      "call": "sb.exec_stream",
+      "args": {"cmd": ["lost"]},
+      "expect": [{"type": "stdout"}, {"type": "error", "code": "agent_lost", "message": "the guest agent went away"}],
+      "no_cli": "about the SDKs' own behaviour"
+    },
+    {
+      "name": "exec_stream may be left early",
+      "call": "sb.exec_stream",
+      "args": {"cmd": ["spam", "50"]},
+      "take": 2,
+      "expect": [{"type": "stdout"}, {"type": "stdout"}],
+      "no_cli": "about the SDKs' own behaviour"
+    },
+    {
+      "name": "exec_stream of a sandbox that is not there",
+      "call": "sb.exec_stream",
+      "args": {"cmd": ["echo"]},
+      "on": "absent",
+      "error": {"type": "NotFoundError", "status": 404, "code": "not_found"},
+      "no_cli": "about the SDKs' own behaviour"
+    },
+    {
+      "name": "signal_exec",
+      "call": "sb.signal_exec",
+      "args": {"exec_id": "ex_0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e", "signal": 15},
+      "expect": {"id": "sbx_00000000000000aa", "signal": 15, "delivered": true},
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/sandboxes/work/exec/ex_0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e/signal",
+          "query": [],
+          "json": {"signal": 15},
+          "content_type": "application/json"
+        }
+      ],
+      "no_cli": "hsbx signals only the WebSocket exec it runs itself"
+    },
+    {
+      "name": "sync is a tar of the workspace",
+      "call": "sb.sync",
+      "expect": {"$b64": "dGFyIG9mIC93b3Jrc3BhY2U="},
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/sandboxes/work/sync",
+          "query": [],
+          "json": {},
+          "content_type": "application/json",
+          "accept": "application/x-tar"
+        }
+      ],
+      "no_cli": "hsbx cp unpacks it"
+    },
+    {
+      "name": "sync of a path",
+      "call": "sb.sync",
+      "args": {"path": "/etc"},
+      "expect": {"$b64": "dGFyIG9mIC9ldGM="},
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/sandboxes/work/sync",
+          "query": [],
+          "json": {"path": "/etc"},
+          "content_type": "application/json"
+        }
+      ],
+      "no_cli": "hsbx cp unpacks it"
+    },
+    {
+      "name": "sync of another length than said",
+      "call": "sb.sync",
+      "args": {"path": "/lies"},
+      "error": {"type": "ProtocolError"},
+      "no_cli": "hsbx cp unpacks it"
+    },
+    {
+      "name": "export",
+      "call": "sb.export",
+      "args": {"path": "out"},
+      "on": "keeper",
+      "expect": {"$b64": "KLUv/SB6c3RkIHRhcg=="},
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/sandboxes/keeper/export",
+          "query": [],
+          "json": {"path": "out"},
+          "content_type": "application/json",
+          "accept": "application/zstd"
+        }
+      ],
+      "cli": {
+        "argv": ["export", "keeper", "--path", "out", "-o", "-"],
+        "exit": 0,
+        "text": true,
+        "stdout_b64": "KLUv/SB6c3RkIHRhcg==",
+        "requests": [
+          {
+            "method": "POST",
+            "path": "/v1/sandboxes/keeper/export",
+            "query": [],
+            "json": {"path": "out", "format": "tar.zst"},
+            "content_type": "application/json"
+          }
+        ]
+      }
+    },
+    {
+      "name": "open an endpoint",
+      "call": "sb.open_endpoint",
+      "args": {"port": 8080},
+      "expect": {"port": 8080, "public": false, "private": true, "lifetime": "until_stopped"},
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/sandboxes/work/endpoints",
+          "query": [],
+          "json": {"port": 8080, "public": false},
+          "content_type": "application/json"
+        }
+      ],
+      "cli": {
+        "mcp": "endpoint_open",
+        "arguments": {"sandbox": "work", "port": 8080},
+        "result": {"port": 8080, "lifetime": "until_stopped"}
+      }
+    },
+    {
+      "name": "a public endpoint the sandbox forbids",
+      "call": "sb.open_endpoint",
+      "args": {"port": 80, "public": true},
+      "error": {"type": "ForbiddenError", "status": 403, "code": "inbound_closed"},
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/sandboxes/work/endpoints",
+          "query": [],
+          "json": {"port": 80, "public": true},
+          "content_type": "application/json"
+        }
+      ],
+      "cli": {
+        "mcp": "endpoint_open",
+        "arguments": {"sandbox": "work", "port": 80, "public": true},
+        "tool_error": {"code": "inbound_closed", "status": 403}
+      }
+    },
+    {
+      "name": "revoke an endpoint",
+      "call": "sb.revoke_endpoint",
+      "args": {"port": 8080},
+      "expect": {"port": 8080, "public": false, "revoked": true, "was_open": true},
+      "requests": [{"method": "DELETE", "path": "/v1/sandboxes/work/endpoints/8080", "query": []}],
+      "cli": {"mcp": "endpoint_revoke", "arguments": {"sandbox": "work", "port": 8080}, "result": {"was_open": true}}
+    },
+    {
+      "name": "revoke a public endpoint that was not open",
+      "call": "sb.revoke_endpoint",
+      "args": {"port": 81, "public": true},
+      "expect": {"public": true, "was_open": false},
+      "requests": [{"method": "DELETE", "path": "/v1/sandboxes/work/endpoints/81", "query": [["public", "true"]]}],
+      "cli": {
+        "mcp": "endpoint_revoke",
+        "arguments": {"sandbox": "work", "port": 81, "public": true},
+        "result": {"was_open": false}
+      }
+    },
+    {
+      "name": "stat a link",
+      "call": "sb.files.stat",
+      "args": {"path": "link"},
+      "expect": {"kind": "symlink", "link_target": "notes/a b.txt", "mode": 511},
+      "requests": [{"method": "GET", "path": "/v1/sandboxes/work/files/stat", "query": [["path", "link"]]}],
+      "cli": {"mcp": "files_stat", "arguments": {"sandbox": "work", "path": "link"}, "result": {"kind": "symlink"}}
+    },
+    {
+      "name": "stat what a link leads to",
+      "call": "sb.files.stat",
+      "args": {"path": "link", "follow_symlinks": true},
+      "expect": {"kind": "file", "size": 5},
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v1/sandboxes/work/files/stat",
+          "query": [["path", "link"], ["follow_symlinks", "true"]]
+        }
+      ],
+      "cli": {
+        "mcp": "files_stat",
+        "arguments": {"sandbox": "work", "path": "link", "follow_symlinks": true},
+        "result": {"kind": "file"}
+      }
+    },
+    {
+      "name": "list the workspace",
+      "call": "sb.files.list",
+      "expect": {"path": ".", "entries": [{"path": "notes", "kind": "dir"}], "next_cursor": null, "truncated": false},
+      "requests": [{"method": "GET", "path": "/v1/sandboxes/work/files/list", "query": [["path", "."]]}],
+      "cli": {"mcp": "files_list", "arguments": {"sandbox": "work"}, "result": {"entries": [{"path": "notes"}]}}
+    },
+    {
+      "name": "list deeply, by pages",
+      "call": "sb.files.list",
+      "args": {"path": "notes", "recursive": true, "max_depth": 3, "limit": 2, "cursor": "1"},
+      "expect": {"entries": [{"path": "notes/a b.txt"}, {"path": "notes/é.txt"}], "next_cursor": null},
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v1/sandboxes/work/files/list",
+          "query": [["path", "notes"], ["recursive", "true"], ["max_depth", "3"], ["limit", "2"], ["cursor", "1"]]
+        }
+      ],
+      "cli": {
+        "mcp": "files_list",
+        "arguments": {"sandbox": "work", "path": "notes", "recursive": true, "max_depth": 3, "limit": 2, "cursor": "1"},
+        "result": {"next_cursor": null}
+      }
+    },
+    {
+      "name": "read a file",
+      "call": "sb.files.read",
+      "args": {"path": "notes/é & b.txt"},
+      "expect": {
+        "data": {"$b64": "aMOpbGxvIHfDtnJsZAo="},
+        "text": "héllo wörld\n",
+        "size": 14,
+        "offset": 0,
+        "truncated": false,
+        "mtime_ms": 1767323045678
+      },
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v1/sandboxes/work/files/content",
+          "query": [["path", "notes/é & b.txt"]],
+          "accept": "application/octet-stream"
+        }
+      ],
+      "cli": {
+        "mcp": "files_read",
+        "arguments": {"sandbox": "work", "path": "notes/é & b.txt"},
+        "result": {"text": "héllo wörld\n", "size": 14, "truncated": false},
+        "requests": [
+          {
+            "method": "GET",
+            "path": "/v1/sandboxes/work/files/content",
+            "query": [["path", "notes/é & b.txt"], ["limit", "65536"]]
+          }
+        ]
+      }
+    },
+    {
+      "name": "read a part of a binary file",
+      "call": "sb.files.read",
+      "args": {"path": "bin", "offset": 250, "limit": 4},
+      "expect": {"data": {"$b64": "+vv8/Q=="}, "size": 256, "offset": 250, "truncated": true},
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v1/sandboxes/work/files/content",
+          "query": [["path", "bin"], ["offset", "250"], ["limit", "4"]]
+        }
+      ],
+      "cli": {
+        "mcp": "files_read",
+        "arguments": {"sandbox": "work", "path": "bin", "offset": 250, "limit": 4},
+        "result": {"b64": "+vv8/Q==", "truncated": true, "next_offset": 254}
+      }
+    },
+    {
+      "name": "read what is not there",
+      "call": "sb.files.read",
+      "args": {"path": "missing"},
+      "error": {"type": "NotFoundError", "status": 404, "code": "file_not_found"},
+      "cli": {
+        "mcp": "files_read",
+        "arguments": {"sandbox": "work", "path": "missing"},
+        "tool_error": {"code": "file_not_found", "status": 404}
+      }
+    },
+    {
+      "name": "write text",
+      "call": "sb.files.write",
+      "args": {"path": "notes/new.txt", "data": "héy", "mode": "600", "parents": true},
+      "expect": {"path": "notes/new.txt", "size": 4, "mode": 384},
+      "requests": [
+        {
+          "method": "PUT",
+          "path": "/v1/sandboxes/work/files/content",
+          "query": [["path", "notes/new.txt"], ["mode", "600"], ["parents", "true"]],
+          "body_b64": "aMOpeQ==",
+          "content_type": "application/octet-stream"
+        }
+      ],
+      "cli": {
+        "mcp": "files_write",
+        "arguments": {"sandbox": "work", "path": "notes/new.txt", "text": "héy", "mode": "600", "parents": true},
+        "result": {"size": 4}
+      }
+    },
+    {
+      "name": "append bytes",
+      "call": "sb.files.write",
+      "args": {"path": "log", "data": {"$b64": "AP8="}, "append": true},
+      "expect": {"size": 2},
+      "requests": [
+        {
+          "method": "PUT",
+          "path": "/v1/sandboxes/work/files/content",
+          "query": [["path", "log"], ["append", "true"]],
+          "body_b64": "AP8="
+        }
+      ],
+      "cli": {
+        "mcp": "files_write",
+        "arguments": {"sandbox": "work", "path": "log", "b64": "AP8=", "append": true},
+        "result": {"size": 2}
+      }
+    },
+    {
+      "name": "write an empty file",
+      "call": "sb.files.write",
+      "args": {"path": "empty", "data": ""},
+      "expect": {"size": 0},
+      "requests": [
+        {
+          "method": "PUT",
+          "path": "/v1/sandboxes/work/files/content",
+          "query": [["path", "empty"]],
+          "content_type": "application/octet-stream"
+        }
+      ],
+      "cli": {"mcp": "files_write", "arguments": {"sandbox": "work", "path": "empty", "text": ""}, "result": {"size": 0}}
+    },
+    {
+      "name": "write a file that must be new",
+      "call": "sb.files.write",
+      "args": {"path": "there", "data": "x", "exclusive": true},
+      "error": {"type": "ConflictError", "code": "already_exists"},
+      "requests": [
+        {
+          "method": "PUT",
+          "path": "/v1/sandboxes/work/files/content",
+          "query": [["path", "there"], ["exclusive", "true"]],
+          "body_b64": "eA=="
+        }
+      ],
+      "cli": {
+        "mcp": "files_write",
+        "arguments": {"sandbox": "work", "path": "there", "text": "x", "exclusive": true},
+        "tool_error": {"code": "already_exists"}
+      }
+    },
+    {
+      "name": "make a directory",
+      "call": "sb.files.mkdir",
+      "args": {"path": "a/b", "parents": true, "mode": "700"},
+      "expect": {"kind": "dir", "mode": 448},
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/sandboxes/work/files/mkdir",
+          "query": [],
+          "json": {"path": "a/b", "parents": true, "mode": "700"},
+          "content_type": "application/json"
+        }
+      ],
+      "cli": {
+        "mcp": "files_mkdir",
+        "arguments": {"sandbox": "work", "path": "a/b", "parents": true, "mode": "700"},
+        "result": {"kind": "dir"}
+      }
+    },
+    {
+      "name": "move",
+      "call": "sb.files.move",
+      "args": {"src": "a", "dst": "there", "overwrite": true},
+      "expect": {"path": "there"},
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/sandboxes/work/files/move",
+          "query": [],
+          "json": {"from": "a", "to": "there", "overwrite": true},
+          "content_type": "application/json"
+        }
+      ],
+      "cli": {
+        "mcp": "files_move",
+        "arguments": {"sandbox": "work", "from": "a", "to": "there", "overwrite": true},
+        "result": {"path": "there"}
+      }
+    },
+    {
+      "name": "remove a tree",
+      "call": "sb.files.remove",
+      "args": {"path": "a", "recursive": true},
+      "expect": {"path": "a", "removed": true},
+      "requests": [{"method": "DELETE", "path": "/v1/sandboxes/work/files", "query": [["path", "a"], ["recursive", "true"]]}],
+      "cli": {
+        "mcp": "files_remove",
+        "arguments": {"sandbox": "work", "path": "a", "recursive": true},
+        "result": {"removed": true}
+      }
+    },
+    {
+      "name": "remove what may be gone",
+      "call": "sb.files.remove",
+      "args": {"path": "missing", "force": true},
+      "expect": {"removed": false},
+      "requests": [{"method": "DELETE", "path": "/v1/sandboxes/work/files", "query": [["path", "missing"], ["force", "true"]]}],
+      "cli": {
+        "mcp": "files_remove",
+        "arguments": {"sandbox": "work", "path": "missing", "force": true},
+        "result": {"removed": false}
+      }
+    },
+    {
+      "name": "watch until the directory goes",
+      "call": "sb.files.watch",
+      "args": {"path": "going", "recursive": true, "max_depth": 2},
+      "expect": [
+        {"type": "ready", "watched_dirs": 2},
+        {"type": "change", "kind": "create", "path": "notes/é.txt"},
+        {"type": "overflow", "reason": "stream_backpressure", "dropped": 12},
+        {"type": "root_removed", "seq": 3}
+      ],
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v1/sandboxes/work/files/watch",
+          "query": [["path", "going"], ["recursive", "true"], ["max_depth", "2"]],
+          "accept": "text/event-stream"
+        }
+      ],
+      "no_cli": "deliberately not an MCP tool: it would never answer"
+    },
+    {
+      "name": "watch until the sandbox goes",
+      "call": "sb.files.watch",
+      "expect": [
+        {"type": "ready", "watched_dirs": 2},
+        {"type": "change", "kind": "create", "path": "notes/é.txt"},
+        {"type": "overflow", "reason": "stream_backpressure", "dropped": 12},
+        {"type": "error", "code": "agent_lost"}
+      ],
+      "requests": [{"method": "GET", "path": "/v1/sandboxes/work/files/watch", "query": [["path", "."]]}],
+      "no_cli": "deliberately not an MCP tool: it would never answer"
+    },
+    {
+      "name": "a watch may be left early",
+      "call": "sb.files.watch",
+      "take": 1,
+      "expect": [{"type": "ready"}],
+      "no_cli": "deliberately not an MCP tool: it would never answer"
+    },
+    {
+      "name": "start a process",
+      "call": "sb.processes.start",
+      "args": {
+        "cmd": ["make", "serve"],
+        "env": {"A": "1"},
+        "cwd": "/workspace/app",
+        "buffer_bytes": 8192,
+        "retain_s": 60,
+        "stdin_open": false
+      },
+      "expect": {
+        "id": "proc_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+        "state": "running",
+        "cmd": ["make", "serve"],
+        "stdin_open": false
+      },
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/sandboxes/work/processes",
+          "query": [],
+          "json": {
+            "cmd": ["make", "serve"],
+            "env": {"A": "1"},
+            "cwd": "/workspace/app",
+            "buffer_bytes": 8192,
+            "retain_s": 60,
+            "stdin_open": false
+          },
+          "content_type": "application/json"
+        }
+      ],
+      "cli": {
+        "mcp": "process_start",
+        "arguments": {
+          "sandbox": "work",
+          "cmd": ["make", "serve"],
+          "env": {"A": "1"},
+          "cwd": "/workspace/app",
+          "buffer_bytes": 8192,
+          "retain_s": 60,
+          "stdin_open": false
+        },
+        "result": {"id": "proc_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a"}
+      }
+    },
+    {
+      "name": "list processes",
+      "call": "sb.processes.list",
+      "expect": {
+        "processes": [
+          {"id": "proc_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a", "state": "running"},
+          {"id": "proc_0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b", "state": "exited", "exit_code": 3}
+        ]
+      },
+      "requests": [{"method": "GET", "path": "/v1/sandboxes/work/processes", "query": []}],
+      "cli": {
+        "mcp": "process_list",
+        "arguments": {"sandbox": "work"},
+        "result": {
+          "processes": [{"id": "proc_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a"}, {"id": "proc_0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"}]
+        }
+      }
+    },
+    {
+      "name": "list running processes",
+      "call": "sb.processes.list",
+      "args": {"include_exited": false},
+      "expect": {"processes": [{"id": "proc_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a"}]},
+      "requests": [{"method": "GET", "path": "/v1/sandboxes/work/processes", "query": [["include_exited", "false"]]}],
+      "cli": {
+        "mcp": "process_list",
+        "arguments": {"sandbox": "work", "include_exited": false},
+        "result": {"processes": [{"id": "proc_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a"}]}
+      }
+    },
+    {
+      "name": "get a process",
+      "call": "sb.processes.get",
+      "args": {"proc_id": "proc_0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"},
+      "expect": {"id": "proc_0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b", "exit_code": 3},
+      "requests": [{"method": "GET", "path": "/v1/sandboxes/work/processes/proc_0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b", "query": []}],
+      "cli": {
+        "mcp": "process_get",
+        "arguments": {"sandbox": "work", "proc_id": "proc_0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"},
+        "result": {"exit_code": 3}
+      }
+    },
+    {
+      "name": "get a process that is not there",
+      "call": "sb.processes.get",
+      "args": {"proc_id": "proc_x"},
+      "error": {"type": "NotFoundError", "code": "process_not_found"},
+      "cli": {
+        "mcp": "process_get",
+        "arguments": {"sandbox": "work", "proc_id": "proc_x"},
+        "tool_error": {"code": "process_not_found"}
+      }
+    },
+    {
+      "name": "a process's output to its end",
+      "call": "sb.processes.output",
+      "args": {"proc_id": "proc_0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"},
+      "expect": [
+        {"type": "attached", "state": "exited", "truncated": false},
+        {"type": "output", "stream": "stdout", "offset": 0, "next_offset": 2, "data": {"$b64": "aMM="}},
+        {"type": "output", "stream": "stdout", "data": {"$b64": "qWxsbwo="}},
+        {"type": "output", "stream": "stderr", "data": {"$b64": "ZXJyCg=="}, "next_offset": 11},
+        {"type": "exit", "exit_code": 3, "next_cursor": 11}
+      ],
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v1/sandboxes/work/processes/proc_0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b/output",
+          "query": [],
+          "accept": "text/event-stream"
+        }
+      ],
+      "cli": {
+        "mcp": "process_output",
+        "arguments": {"sandbox": "work", "proc_id": "proc_0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"},
+        "result": {
+          "state": "exited",
+          "exit_code": 3,
+          "next_cursor": 11,
+          "truncated": false,
+          "chunks": [{"stream": "stdout", "text": "héllo\n"}, {"stream": "stderr", "text": "err\n"}]
+        },
+        "requests": [
+          {
+            "method": "GET",
+            "path": "/v1/sandboxes/work/processes/proc_0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b/output",
+            "query": [["follow", "false"]]
+          }
+        ]
+      }
+    },
+    {
+      "name": "a process's output so far, from a cursor",
+      "call": "sb.processes.output",
+      "args": {"proc_id": "proc_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a", "cursor": 7, "follow": false},
+      "expect": [
+        {"type": "attached", "start_cursor": 7},
+        {"type": "output", "data": {"$b64": "ZXJyCg=="}},
+        {"type": "end", "next_cursor": 11}
+      ],
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v1/sandboxes/work/processes/proc_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a/output",
+          "query": [["cursor", "7"], ["follow", "false"]]
+        }
+      ],
+      "cli": {
+        "mcp": "process_output",
+        "arguments": {"sandbox": "work", "proc_id": "proc_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a", "cursor": 7},
+        "result": {"state": "running", "exit_code": null, "next_cursor": 11, "chunks": [{"stream": "stderr", "text": "err\n"}]}
+      }
+    },
+    {
+      "name": "output that is gone is said",
+      "call": "sb.processes.output",
+      "args": {"proc_id": "proc_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a", "cursor": 1, "follow": false},
+      "expect": [
+        {"type": "attached", "truncated": true, "dropped_bytes": 1, "start_cursor": 2},
+        {"type": "output", "offset": 2},
+        {"type": "output"},
+        {"type": "end"}
+      ],
+      "cli": {
+        "mcp": "process_output",
+        "arguments": {"sandbox": "work", "proc_id": "proc_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a", "cursor": 1},
+        "result": {"dropped_bytes": 1, "next_cursor": 11}
+      }
+    },
+    {
+      "name": "write bytes to stdin",
+      "call": "sb.processes.stdin",
+      "args": {"proc_id": "proc_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a", "data": {"$b64": "AAEC"}},
+      "expect": {"written": 3, "eof": false},
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/sandboxes/work/processes/proc_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a/stdin",
+          "query": [],
+          "json": {"b64": "AAEC", "eof": false},
+          "content_type": "application/json"
+        }
+      ],
+      "cli": {
+        "mcp": "process_stdin",
+        "arguments": {"sandbox": "work", "proc_id": "proc_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a", "b64": "AAEC"},
+        "result": {"written": 3}
+      }
+    },
+    {
+      "name": "write text to stdin and close it",
+      "call": "sb.processes.stdin",
+      "args": {"proc_id": "proc_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a", "text": "q\n", "eof": true},
+      "expect": {"written": 2, "eof": true},
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/sandboxes/work/processes/proc_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a/stdin",
+          "query": [],
+          "json": {"text": "q\n", "eof": true},
+          "content_type": "application/json"
+        }
+      ],
+      "cli": {
+        "mcp": "process_stdin",
+        "arguments": {"sandbox": "work", "proc_id": "proc_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a", "text": "q\n", "eof": true},
+        "result": {"written": 2, "eof": true}
+      }
+    },
+    {
+      "name": "stdin takes bytes or text, not both",
+      "call": "sb.processes.stdin",
+      "args": {"proc_id": "proc_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a", "data": {"$b64": "eA=="}, "text": "y"},
+      "error": {"type": "invalid"},
+      "requests": [],
+      "cli": {
+        "mcp": "process_stdin",
+        "arguments": {"sandbox": "work", "proc_id": "proc_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a", "b64": "eA==", "text": "y"},
+        "rpc_error": -32602,
+        "requests": []
+      }
+    },
+    {
+      "name": "signal a process",
+      "call": "sb.processes.signal",
+      "args": {"proc_id": "proc_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a", "signal": 15},
+      "expect": {
+        "id": "sbx_00000000000000aa",
+        "proc_id": "proc_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+        "signal": 15,
+        "delivered": true
+      },
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/sandboxes/work/processes/proc_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a/signal",
+          "query": [],
+          "json": {"signal": 15},
+          "content_type": "application/json"
+        }
+      ],
+      "cli": {
+        "mcp": "process_signal",
+        "arguments": {"sandbox": "work", "proc_id": "proc_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a", "signal": 15},
+        "result": {"delivered": true}
+      }
+    },
+    {
+      "name": "delete a running process",
+      "call": "sb.processes.delete",
+      "args": {"proc_id": "proc_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a", "force": true},
+      "expect": {"proc_id": "proc_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a", "killed": true},
+      "requests": [
+        {
+          "method": "DELETE",
+          "path": "/v1/sandboxes/work/processes/proc_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+          "query": [["force", "true"]]
+        }
+      ],
+      "cli": {
+        "mcp": "process_delete",
+        "arguments": {"sandbox": "work", "proc_id": "proc_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a", "force": true},
+        "result": {"killed": true}
+      }
+    },
+    {
+      "name": "list bases",
+      "call": "client.bases.list",
+      "expect": {
+        "bases": [{"name": "dev"}, {"name": "python-3.13", "source": {"oci_ref": "python:3.13"}}],
+        "pinned_store": [{"aliases": ["dev"]}]
+      },
+      "requests": [{"method": "GET", "path": "/v1/bases", "query": []}],
+      "cli": {"argv": ["bases"], "exit": 0, "json": {"bases": [{"name": "dev"}, {"name": "python-3.13"}]}}
+    },
+    {
+      "name": "collect unused bases",
+      "call": "client.bases.gc",
+      "expect": {"removed": ["b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"], "freed_bytes": 500, "kept": 1},
+      "requests": [{"method": "DELETE", "path": "/v1/bases/gc", "query": []}],
+      "cli": {"argv": ["bases", "gc"], "exit": 0, "json": {"freed_bytes": 500}}
+    },
+    {
+      "name": "build a base named after its image",
+      "call": "client.bases.build",
+      "args": {"from_image": "python:3.13"},
+      "expect": {"name": "python-3.13", "replaced": false, "source": {"oci_ref": "python:3.13"}},
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/bases/build",
+          "query": [],
+          "json": {"name": "python-3.13", "from_image": "python:3.13"},
+          "content_type": "application/json"
+        }
+      ],
+      "cli": {"argv": ["bases", "build", "--from-image", "python:3.13"], "exit": 0, "json": {"name": "python-3.13"}}
+    },
+    {
+      "name": "build a base with every option",
+      "call": "client.bases.build",
+      "args": {
+        "from_image": "registry.example.test:5000/team/App@sha256:b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+        "name": "dev",
+        "replace": true,
+        "builder_base": "base",
+        "platform": "linux/amd64",
+        "vcpu": 4,
+        "mem_mib": 4096,
+        "disk_gib": 32,
+        "timeout_s": 900,
+        "registry_auth": {"token": "t0"}
+      },
+      "expect": {"name": "dev", "replaced": true},
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/bases/build",
+          "query": [],
+          "json": {
+            "name": "dev",
+            "from_image": "registry.example.test:5000/team/App@sha256:b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+            "replace": true,
+            "builder_base": "base",
+            "platform": "linux/amd64",
+            "vcpu": 4,
+            "mem_mib": 4096,
+            "disk_gib": 32,
+            "timeout_s": 900,
+            "registry_auth": {"token": "t0"}
+          },
+          "content_type": "application/json"
+        }
+      ],
+      "cli": {
+        "argv": [
+          "bases",
+          "build",
+          "dev",
+          "--from-image",
+          "registry.example.test:5000/team/App@sha256:b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+          "--replace",
+          "--builder-base",
+          "base",
+          "--platform",
+          "linux/amd64",
+          "--vcpu",
+          "4",
+          "--mem",
+          "4096",
+          "--disk",
+          "32",
+          "--timeout",
+          "900",
+          "--registry-token-stdin"
+        ],
+        "exit": 0,
+        "stdin": "t0\n",
+        "json": {"name": "dev"}
+      }
+    },
+    {
+      "name": "the base of docker.io/library/Alpine is alpine",
+      "call": "client.bases.build",
+      "args": {"from_image": "docker.io/library/Alpine"},
+      "expect": {"name": "alpine"},
+      "cli": {"argv": ["bases", "build", "--from-image", "docker.io/library/Alpine"], "exit": 0, "json": {"name": "alpine"}}
+    },
+    {
+      "name": "the base of gcr.io/distroless/static-debian12:nonroot is distroless-static-debian12-nonroot",
+      "call": "client.bases.build",
+      "args": {"from_image": "gcr.io/distroless/static-debian12:nonroot"},
+      "expect": {"name": "distroless-static-debian12-nonroot"},
+      "cli": {
+        "argv": ["bases", "build", "--from-image", "gcr.io/distroless/static-debian12:nonroot"],
+        "exit": 0,
+        "json": {"name": "distroless-static-debian12-nonroot"}
+      }
+    },
+    {
+      "name": "the base of localhost/x/_y_ is x-_y",
+      "call": "client.bases.build",
+      "args": {"from_image": "localhost/x/_y_"},
+      "expect": {"name": "x-_y"},
+      "cli": {"argv": ["bases", "build", "--from-image", "localhost/x/_y_"], "exit": 0, "json": {"name": "x-_y"}}
+    },
+    {
+      "name": "an image no name can be made from",
+      "call": "client.bases.build",
+      "args": {"from_image": "@sha256:b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"},
+      "error": {"type": "invalid"},
+      "requests": [],
+      "cli": {
+        "argv": ["bases", "build", "--from-image", "@sha256:b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"],
+        "exit": 2,
+        "error": {"code": "bad_name"}
+      }
+    },
+    {
+      "name": "a base that exists",
+      "call": "client.bases.build",
+      "args": {"from_image": "dev"},
+      "error": {"type": "ConflictError", "code": "base_exists"},
+      "cli": {"argv": ["bases", "build", "--from-image", "dev"], "exit": 4, "error": {"code": "base_exists"}}
+    },
+    {
+      "name": "an image that cannot be pulled",
+      "call": "client.bases.build",
+      "args": {"from_image": "nowhere/x"},
+      "error": {"type": "ApiError", "status": 422, "code": "base_build_failed"},
+      "cli": {
+        "argv": ["bases", "build", "--from-image", "nowhere/x"],
+        "exit": 1,
+        "error": {"code": "base_build_failed", "status": 422}
+      }
+    },
+    {
+      "name": "list warm bases",
+      "call": "client.warm_bases.list",
+      "args": {"limit": 5, "cursor": "a"},
+      "expect": {"bases": [{"name": "deps", "gb": 0.5}], "next": null},
+      "requests": [{"method": "GET", "path": "/v1/warm-bases", "query": [["limit", "5"], ["cursor", "a"]]}],
+      "cli": {"mcp": "warm_bases_list", "arguments": {"limit": 5, "cursor": "a"}, "result": {"bases": [{"name": "deps"}]}}
+    },
+    {
+      "name": "save a warm base",
+      "call": "client.warm_bases.save",
+      "args": {"sandbox": "work", "name": "deps", "replace": true, "allow_slow_freeze": true},
+      "expect": {"name": "deps", "sandbox_id": "sbx_00000000000000aa", "state": "running"},
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/warm-bases",
+          "query": [],
+          "json": {"name": "deps", "sandbox_id": "work", "replace": true, "allow_slow_freeze": true},
+          "content_type": "application/json"
+        }
+      ],
+      "cli": {
+        "argv": ["warm", "save", "work", "deps", "--replace", "--allow-slow-freeze"],
+        "exit": 0,
+        "json": {"name": "deps"}
+      }
+    },
+    {
+      "name": "a warm save that needs a stop",
+      "call": "client.warm_bases.save",
+      "args": {"sandbox": "work", "name": "big"},
+      "error": {
+        "type": "ConflictError",
+        "code": "snapshot_requires_stop",
+        "extra": {"allocated_bytes": null, "limit_bytes": 536870912}
+      },
+      "cli": {
+        "argv": ["warm", "save", "work", "big"],
+        "exit": 4,
+        "error": {"code": "snapshot_requires_stop", "limit_bytes": 536870912}
+      }
+    },
+    {
+      "name": "delete a warm base",
+      "call": "client.warm_bases.delete",
+      "args": {"name": "deps"},
+      "expect": {"name": "deps", "state": "deleted", "existed": true},
+      "requests": [{"method": "DELETE", "path": "/v1/warm-bases/deps", "query": []}],
+      "cli": {"argv": ["warm", "delete", "deps"], "exit": 0, "json": {"existed": true}}
+    },
+    {
+      "name": "list tokens",
+      "call": "client.tokens.list",
+      "expect": {"tokens": [{"name": "ci", "scopes": ["exec", "read"], "revoked_at": null}]},
+      "requests": [{"method": "GET", "path": "/v1/tokens", "query": []}],
+      "no_cli": "deliberately not an MCP tool; this hsbx has no command for it"
+    },
+    {
+      "name": "list revoked tokens too",
+      "call": "client.tokens.list",
+      "args": {"include_revoked": true},
+      "expect": {"tokens": [{"name": "ci"}, {"name": "old", "revoked_at": 1767323046}]},
+      "requests": [{"method": "GET", "path": "/v1/tokens", "query": [["include_revoked", "true"]]}],
+      "no_cli": "deliberately not an MCP tool; this hsbx has no command for it"
+    },
+    {
+      "name": "mint a token bound to a sandbox",
+      "call": "client.tokens.create",
+      "args": {"name": "ci", "scopes": ["read", "exec"], "sandbox_id": "work", "label_selector": {"team": "a"}, "ttl_s": 3600},
+      "expect": {
+        "scopes": ["exec", "read"],
+        "sandbox_id": "sbx_00000000000000aa",
+        "label_selector": {"team": "a"},
+        "expires_at": 1767326645
+      },
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/tokens",
+          "query": [],
+          "json": {
+            "name": "ci",
+            "scopes": ["read", "exec"],
+            "sandbox_id": "work",
+            "label_selector": {"team": "a"},
+            "ttl_s": 3600
+          },
+          "content_type": "application/json"
+        }
+      ],
+      "no_cli": "deliberately not an MCP tool; this hsbx has no command for it"
+    },
+    {
+      "name": "mint a token that never expires",
+      "call": "client.tokens.create",
+      "args": {"name": "ci", "scopes": ["read"], "never_expires": true},
+      "expect": {"expires_at": null},
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/tokens",
+          "query": [],
+          "json": {"name": "ci", "scopes": ["read"], "never_expires": true},
+          "content_type": "application/json"
+        }
+      ],
+      "no_cli": "deliberately not an MCP tool; this hsbx has no command for it"
+    },
+    {
+      "name": "ttl_s and never_expires exclude each other",
+      "call": "client.tokens.create",
+      "args": {"name": "ci", "scopes": ["read"], "ttl_s": 60, "never_expires": true},
+      "error": {"type": "invalid"},
+      "requests": [],
+      "no_cli": "deliberately not an MCP tool; this hsbx has no command for it"
+    },
+    {
+      "name": "revoke a token",
+      "call": "client.tokens.revoke",
+      "args": {"token_id": "tok_00000000000000d1"},
+      "expect": {"id": "tok_00000000000000d1", "state": "revoked", "revoked_at": 1767323046},
+      "requests": [{"method": "DELETE", "path": "/v1/tokens/tok_00000000000000d1", "query": []}],
+      "no_cli": "deliberately not an MCP tool; this hsbx has no command for it"
+    },
+    {
+      "name": "400 invalid_input",
+      "call": "client.sandboxes.get",
+      "args": {"sandbox": "bad-request"},
+      "error": {
+        "type": "BadRequestError",
+        "status": 400,
+        "code": "invalid_input",
+        "message": "ttl_s out of range",
+        "extra": {}
+      },
+      "requests": [{"method": "GET", "path": "/v1/sandboxes/bad-request", "query": []}],
+      "cli": {
+        "mcp": "sandbox_get",
+        "arguments": {"sandbox": "bad-request"},
+        "tool_error": {"code": "invalid_input", "status": 400}
+      }
+    },
+    {
+      "name": "403 forbidden",
+      "call": "client.sandboxes.get",
+      "args": {"sandbox": "forbidden"},
+      "error": {"type": "ForbiddenError", "status": 403, "code": "forbidden"},
+      "requests": [{"method": "GET", "path": "/v1/sandboxes/forbidden", "query": []}],
+      "cli": {
+        "mcp": "sandbox_get",
+        "arguments": {"sandbox": "forbidden"},
+        "tool_error": {"code": "forbidden", "status": 403}
+      }
+    },
+    {
+      "name": "404 not_found",
+      "call": "client.sandboxes.get",
+      "args": {"sandbox": "absent"},
+      "error": {"type": "NotFoundError", "status": 404, "code": "not_found", "message": "no such sandbox"},
+      "requests": [{"method": "GET", "path": "/v1/sandboxes/absent", "query": []}],
+      "cli": {"mcp": "sandbox_get", "arguments": {"sandbox": "absent"}, "tool_error": {"code": "not_found", "status": 404}}
+    },
+    {
+      "name": "an error without a body",
+      "call": "client.sandboxes.get",
+      "args": {"sandbox": "no-method"},
+      "error": {"type": "ApiError", "status": 405, "code": "http_405", "message": "", "extra": {}},
+      "requests": [{"method": "GET", "path": "/v1/sandboxes/no-method", "query": []}],
+      "cli": {"mcp": "sandbox_get", "arguments": {"sandbox": "no-method"}, "tool_error": {"code": "http_405", "status": 405}}
+    },
+    {
+      "name": "an error of the flat shape",
+      "call": "client.sandboxes.get",
+      "args": {"sandbox": "flat-error"},
+      "error": {
+        "type": "ConflictError",
+        "status": 409,
+        "code": "sandbox_stopping",
+        "message": "still stopping",
+        "extra": {"retry_s": 2}
+      },
+      "requests": [{"method": "GET", "path": "/v1/sandboxes/flat-error", "query": []}],
+      "cli": {
+        "mcp": "sandbox_get",
+        "arguments": {"sandbox": "flat-error"},
+        "tool_error": {"code": "sandbox_stopping", "status": 409, "retry_s": 2}
+      }
+    },
+    {
+      "name": "413 payload_too_large",
+      "call": "client.sandboxes.get",
+      "args": {"sandbox": "too-large"},
+      "error": {"type": "PayloadTooLargeError", "status": 413, "code": "payload_too_large"},
+      "requests": [{"method": "GET", "path": "/v1/sandboxes/too-large", "query": []}],
+      "cli": {
+        "mcp": "sandbox_get",
+        "arguments": {"sandbox": "too-large"},
+        "tool_error": {"code": "payload_too_large", "status": 413}
+      }
+    },
+    {
+      "name": "429 too_many_requests",
+      "call": "client.sandboxes.get",
+      "args": {"sandbox": "rate-limited"},
+      "error": {"type": "RateLimitError", "status": 429, "code": "too_many_requests"},
+      "requests": [{"method": "GET", "path": "/v1/sandboxes/rate-limited", "query": []}],
+      "cli": {
+        "mcp": "sandbox_get",
+        "arguments": {"sandbox": "rate-limited"},
+        "tool_error": {"code": "too_many_requests", "status": 429}
+      }
+    },
+    {
+      "name": "500 internal",
+      "call": "client.sandboxes.get",
+      "args": {"sandbox": "broken"},
+      "error": {"type": "ApiError", "status": 500, "code": "internal"},
+      "requests": [{"method": "GET", "path": "/v1/sandboxes/broken", "query": []}],
+      "cli": {"mcp": "sandbox_get", "arguments": {"sandbox": "broken"}, "tool_error": {"code": "internal", "status": 500}}
+    },
+    {
+      "name": "501 unsupported",
+      "call": "client.sandboxes.get",
+      "args": {"sandbox": "old-guest"},
+      "error": {"type": "UnsupportedError", "status": 501, "code": "unsupported"},
+      "requests": [{"method": "GET", "path": "/v1/sandboxes/old-guest", "query": []}],
+      "cli": {
+        "mcp": "sandbox_get",
+        "arguments": {"sandbox": "old-guest"},
+        "tool_error": {"code": "unsupported", "status": 501}
+      }
+    },
+    {
+      "name": "an error that is not JSON",
+      "call": "client.sandboxes.get",
+      "args": {"sandbox": "proxy-page"},
+      "error": {"type": "ApiError", "status": 502, "code": "http_502", "message": "<html>bad gateway</html>"},
+      "requests": [{"method": "GET", "path": "/v1/sandboxes/proxy-page", "query": []}],
+      "cli": {
+        "mcp": "sandbox_get",
+        "arguments": {"sandbox": "proxy-page"},
+        "tool_error": {"code": "http_502", "status": 502}
+      }
+    },
+    {
+      "name": "503 provider_paused",
+      "call": "client.sandboxes.get",
+      "args": {"sandbox": "paused"},
+      "error": {"type": "CapacityError", "status": 503, "code": "provider_paused"},
+      "requests": [{"method": "GET", "path": "/v1/sandboxes/paused", "query": []}],
+      "cli": {
+        "mcp": "sandbox_get",
+        "arguments": {"sandbox": "paused"},
+        "tool_error": {"code": "provider_paused", "status": 503}
+      }
+    },
+    {
+      "name": "a redirect is not followed",
+      "call": "client.sandboxes.get",
+      "args": {"sandbox": "redirect"},
+      "error": {"type": "ApiError", "status": 302, "code": "http_302"},
+      "requests": [{"method": "GET", "path": "/v1/sandboxes/redirect", "query": []}],
+      "cli": {"mcp": "sandbox_get", "arguments": {"sandbox": "redirect"}, "tool_error": {"code": "http_302", "status": 302}}
+    },
+    {
+      "name": "507 with what is used and allowed",
+      "call": "client.sandboxes.create",
+      "args": {"base": "full"},
+      "error": {
+        "type": "ApiError",
+        "status": 507,
+        "code": "persistent_quota_exceeded",
+        "message": "over the ceiling",
+        "extra": {"used_bytes": 90, "cap_bytes": 80}
+      },
+      "cli": {
+        "argv": ["create", "--base", "full"],
+        "exit": 4,
+        "error": {"code": "persistent_quota_exceeded", "used_bytes": 90, "cap_bytes": 80}
+      }
+    },
+    {
+      "name": "401 for a wrong token",
+      "call": "client.health",
+      "client": {"token": "wrong-token-value"},
+      "error": {"type": "UnauthorizedError", "status": 401, "code": "unauthorized", "never": "wrong-token-value"},
+      "cli": {
+        "argv": ["status"],
+        "exit": 1,
+        "error": {"code": "unauthorized", "status": 401},
+        "never": "wrong-token-value",
+        "requests": [{"method": "GET", "path": "/v1/health", "query": []}]
+      }
+    },
+    {
+      "name": "a daemon that echoes the token",
+      "call": "client.sandboxes.get",
+      "args": {"sandbox": "leaky"},
+      "error": {
+        "type": "ApiError",
+        "status": 500,
+        "code": "internal",
+        "message": "bad header: Bearer <redacted>",
+        "extra": {"sent": "<redacted>"},
+        "never": "$token"
+      },
+      "cli": {
+        "mcp": "sandbox_get",
+        "arguments": {"sandbox": "leaky"},
+        "tool_error": {"code": "internal", "message": "bad header: Bearer <redacted>"},
+        "never": "$token"
+      }
+    },
+    {
+      "name": "an answer that is not JSON",
+      "call": "client.sandboxes.get",
+      "args": {"sandbox": "not-json"},
+      "error": {"type": "ProtocolError"},
+      "cli": {"mcp": "sandbox_get", "arguments": {"sandbox": "not-json"}, "tool_error": {"code": "bad_response"}}
+    },
+    {
+      "name": "an answer cut short",
+      "call": "client.sandboxes.get",
+      "args": {"sandbox": "cut-short"},
+      "error": {"type": "ConnectionError"},
+      "cli": {"mcp": "sandbox_get", "arguments": {"sandbox": "cut-short"}, "tool_error": {"code": "connection_lost"}}
+    },
+    {
+      "name": "an answer that does not come in time",
+      "call": "client.sandboxes.get",
+      "args": {"sandbox": "slow"},
+      "client": {"timeout_s": 0.2},
+      "error": {"type": "TimeoutError"},
+      "no_cli": "hsbx waits a minute"
+    },
+    {
+      "name": "no daemon there",
+      "call": "client.health",
+      "client": {"base_url": "http://127.0.0.1:1"},
+      "error": {"type": "ConnectionError"},
+      "cli": {"argv": ["status"], "exit": 3, "error": {"code": "daemon_unreachable"}}
+    },
+    {
+      "name": "the sandbox '..' is refused here",
+      "call": "client.sandboxes.delete",
+      "args": {"sandbox": ".."},
+      "error": {"type": "invalid"},
+      "requests": [],
+      "cli": {"mcp": "sandbox_delete", "arguments": {"sandbox": ".."}, "rpc_error": -32602, "requests": []}
+    },
+    {
+      "name": "the sandbox '.' is refused here",
+      "call": "client.sandboxes.delete",
+      "args": {"sandbox": "."},
+      "error": {"type": "invalid"},
+      "requests": [],
+      "cli": {"mcp": "sandbox_delete", "arguments": {"sandbox": "."}, "rpc_error": -32602, "requests": []}
+    },
+    {
+      "name": "the sandbox '' is refused here",
+      "call": "client.sandboxes.delete",
+      "args": {"sandbox": ""},
+      "error": {"type": "invalid"},
+      "requests": [],
+      "cli": {"mcp": "sandbox_delete", "arguments": {"sandbox": ""}, "rpc_error": -32602, "requests": []}
+    },
+    {
+      "name": "a warm base called .. is refused here",
+      "call": "client.warm_bases.delete",
+      "args": {"name": ".."},
+      "error": {"type": "invalid"},
+      "requests": [],
+      "no_cli": "about the SDKs' own behaviour"
+    },
+    {
+      "name": "an id is one path segment",
+      "call": "client.sandboxes.get",
+      "args": {"sandbox": "a/../b?c#d%2f é"},
+      "error": {"type": "NotFoundError"},
+      "requests": [{"method": "GET", "path": "/v1/sandboxes/a%2F..%2Fb%3Fc%23d%252f%20%C3%A9", "query": []}],
+      "cli": {"mcp": "sandbox_get", "arguments": {"sandbox": "a/../b?c#d%2f é"}, "rpc_error": -32602, "requests": []}
+    }
+  ]
+}

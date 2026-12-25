@@ -70,6 +70,7 @@ fn put_stopped(e: &Env, n: u64, persistent: bool, needs_fsck: bool, img: Option<
         needs_fsck,
         name: None,
         labels: BTreeMap::new(),
+        scrub_targets: String::new(),
     };
     e.mgr.db().insert(&r).unwrap();
     let dir = e.cfg.vms_dir.join(&id);
@@ -90,24 +91,63 @@ fn put_stopped(e: &Env, n: u64, persistent: bool, needs_fsck: bool, img: Option<
 struct Fixture {
     _dir: tempfile::TempDir,
     img: PathBuf,
-    /// A whiteout (`c 0,0`) was made (root only).
+    /// A whiteout (`c 0,0`) was made (root only, where a filesystem takes one: [`fixture_src`]).
     whiteout: bool,
 }
 
+/// An OverlayFS whiteout at `path`: a character device 0:0.
+fn mknod_whiteout(path: &Path) -> std::io::Result<()> {
+    let p = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: a NUL-terminated path.
+    match unsafe { libc::mknod(p.as_ptr(), libc::S_IFCHR, 0) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+/// An empty directory to build a fixture's source tree in, and whether a whiteout can be made there. An overlayfs
+/// refuses `mknod` of a 0:0 character device with `EPERM`, even to root, so where the temp dir is on one (a
+/// root-in-overlayfs CI microVM) the tree goes on the tmpfs at `/dev/shm`. Only root can make one at all.
+fn fixture_src() -> (tempfile::TempDir, bool) {
+    if !is_root() {
+        eprintln!(
+            "not root: no whiteout (c 0,0) in the fixture; FIFOs and sockets still cover the skip rule"
+        );
+        return (tempfile::tempdir().unwrap(), false);
+    }
+    for d in [tempfile::tempdir(), tempfile::tempdir_in("/dev/shm")] {
+        // No usable `/dev/shm`; an unusable temp dir fails below.
+        let Ok(d) = d else { continue };
+        let probe = d.path().join("probe");
+        match mknod_whiteout(&probe) {
+            Ok(()) => {
+                std::fs::remove_file(&probe).unwrap();
+                return (d, true);
+            }
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EPERM | libc::EINVAL)) => {
+                eprintln!("no whiteout (c 0,0) can be made in {}: {e}", d.path().display());
+            }
+            Err(e) => panic!("mknod c 0,0 in {}: {e}", d.path().display()),
+        }
+    }
+    eprintln!("no whiteout (c 0,0) in the fixture; FIFOs and sockets still cover the skip rule");
+    (tempfile::tempdir().unwrap(), false)
+}
+
 /// A 64 MiB journaled ext4 image built with `mkfs.ext4 -d` from a guest-like upper: `upper/workspace` with files,
-/// nested dirs, an empty dir, symlinks (relative, absolute, dangling), a FIFO, a socket and (as root) an OverlayFS
-/// whiteout; plus files outside `/workspace` (`upper/etc/secret`, `docker/layer`) that must never come out. With
-/// `workspace: false` the upper has no `/upper/workspace` at all.
+/// nested dirs, an empty dir, symlinks (relative, absolute, dangling), a FIFO, a socket and (as root, see
+/// [`fixture_src`]) an OverlayFS whiteout; plus files outside `/workspace` (`upper/etc/secret`, `docker/layer`) that
+/// must never come out. With `workspace: false` the upper has no `/upper/workspace` at all.
 fn fixture(workspace: bool) -> Fixture {
     let d = tempfile::tempdir().unwrap();
-    let src = d.path().join("src");
+    let (s, can_whiteout) = fixture_src();
+    let src = s.path().join("src");
     let ws = src.join("upper/workspace");
     std::fs::create_dir_all(src.join("upper/etc")).unwrap();
     std::fs::create_dir_all(src.join("work")).unwrap();
     std::fs::create_dir_all(src.join("docker")).unwrap();
     std::fs::write(src.join("upper/etc/secret"), b"outside the workspace").unwrap();
     std::fs::write(src.join("docker/layer"), b"docker data").unwrap();
-    let mut whiteout = false;
     if workspace {
         std::fs::create_dir_all(ws.join("dir/nested/deeper")).unwrap();
         std::fs::create_dir_all(ws.join("empty")).unwrap();
@@ -128,15 +168,8 @@ fn fixture(workspace: bool) -> Fixture {
         // SAFETY: a NUL-terminated path.
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
         drop(std::os::unix::net::UnixListener::bind(ws.join("sock")).unwrap());
-        if is_root() {
-            let wh = std::ffi::CString::new(ws.join("gone").as_os_str().as_encoded_bytes()).unwrap();
-            // SAFETY: a NUL-terminated path; an OverlayFS whiteout is a character device 0:0.
-            assert_eq!(unsafe { libc::mknod(wh.as_ptr(), libc::S_IFCHR, 0) }, 0);
-            whiteout = true;
-        } else {
-            eprintln!(
-                "not root: no whiteout (c 0,0) in the fixture; FIFOs and sockets still cover the skip rule"
-            );
+        if can_whiteout {
+            mknod_whiteout(&ws.join("gone")).unwrap();
         }
         // A fixed mtime to check it is kept.
         let f = std::fs::File::options()
@@ -154,7 +187,7 @@ fn fixture(workspace: bool) -> Fixture {
     Fixture {
         _dir: d,
         img,
-        whiteout,
+        whiteout: workspace && can_whiteout,
     }
 }
 
@@ -434,7 +467,7 @@ fn assert_workspace_tree(m: &BTreeMap<String, Ent>, whiteout: bool) {
         assert!(m[l].data.is_empty());
     }
     if !whiteout {
-        eprintln!("(whiteout assertion skipped: not root)");
+        eprintln!("(whiteout assertion skipped: none in the fixture)");
     }
 }
 
@@ -979,8 +1012,7 @@ fn fsck_stub() -> (tempfile::TempDir, PathBuf) {
 
 fn set_stub(p: &Path, body: &str) {
     let tmp = p.with_extension("new");
-    std::fs::write(&tmp, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_script(&tmp, body);
     std::fs::rename(&tmp, p).unwrap();
 }
 
@@ -1012,7 +1044,7 @@ async fn stopped_export_frees_the_sandbox_and_has_a_total_deadline() {
     storage::force_pool_reflink(&e.cfg, true);
     let id = put_stopped(&e, 0xd1, true, false, Some(&fx.img));
     let before = sha_of(&upper_of(&e, &id));
-    let rx = e.mgr.export(&id, None).await.unwrap();
+    let rx = e.mgr.export(&id, None, None).await.unwrap();
     assert!(
         e.mgr.lock_for(&id).try_lock().is_ok(),
         "a reflink clone is read: the sandbox lock is free while the body waits"
@@ -1034,7 +1066,7 @@ async fn stopped_export_frees_the_sandbox_and_has_a_total_deadline() {
     storage::force_pool_reflink(&e.cfg, false);
     let id = put_stopped(&e, 0xd2, true, false, Some(&fx.img));
     let t0 = std::time::Instant::now();
-    let rx = e.mgr.export(&id, None).await.unwrap();
+    let rx = e.mgr.export(&id, None, None).await.unwrap();
     assert!(
         e.mgr.lock_for(&id).try_lock().is_err(),
         "no reflink: the upper is read in place, under the lock"
@@ -1320,7 +1352,7 @@ async fn reconcile_settles_a_rebase_cut_around_its_commit() {
     let done = put_stopped(&e, 0xb3, true, false, None);
     std::fs::write(vd(&done).join("upper.ext4.bak"), b"old").unwrap();
     std::fs::write(upper_of(&e, &done), b"new").unwrap();
-    assert!(e.mgr.db().rebase(&done, "dev", &dev, true, None).unwrap());
+    assert!(e.mgr.db().rebase(&done, "dev", &dev, "", true, None).unwrap());
     put_marker(&done, &marker(("smoke-docker", &smoke), ("dev", &dev)));
     // Onto the base it was on: cannot tell, the old upper comes back and gets an e2fsck.
     let same = put_stopped(&e, 0xb4, true, false, None);

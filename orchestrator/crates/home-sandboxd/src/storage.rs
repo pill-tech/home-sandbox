@@ -1327,8 +1327,8 @@ pub(crate) fn fallocate_for_test(f: &std::fs::File, len: u64) -> std::io::Result
 // ---- OSS Phase 2: sandbox names and labels ----
 
 /// Names a sandbox's `name` may never take: they collide with a static route under `/v1/sandboxes/` (`GET
-/// /v1/sandboxes/count`), where a name is accepted in place of an id.
-pub const RESERVED_SANDBOX_NAMES: &[&str] = &["count"];
+/// /v1/sandboxes/count`, `POST /v1/sandboxes/bulk-kill`), where a name is accepted in place of an id.
+pub const RESERVED_SANDBOX_NAMES: &[&str] = &["count", "bulk-kill"];
 
 /// A sandbox name: `^[a-z0-9][a-z0-9._-]{0,63}$`, never starting with `sbx_` (no name can look like an id), and not
 /// one of [`RESERVED_SANDBOX_NAMES`].
@@ -1359,6 +1359,19 @@ pub fn valid_labels(l: &std::collections::BTreeMap<String, String>) -> Result<()
         }
     }
     Ok(())
+}
+
+/// Label keys that start like this are the daemon's own (`home-sandbox/role`: [`crate::base_build::is_builder`]).
+pub const RESERVED_LABEL_PREFIX: &str = "home-sandbox/";
+
+/// What a client may set besides [`valid_labels`]: `Err` names a key that is reserved.
+pub fn unreserved_labels(l: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
+    match l.keys().find(|k| k.starts_with(RESERVED_LABEL_PREFIX)) {
+        Some(k) => Err(format!(
+            "label key {k:?} is reserved: keys starting with {RESERVED_LABEL_PREFIX} are set by home-sandboxd only"
+        )),
+        None => Ok(()),
+    }
 }
 
 // ---- OSS Phase 2: the content-addressed `.store/<sha256>.erofs` base store ----
@@ -1439,10 +1452,25 @@ impl Drop for TmpOnDrop {
     }
 }
 
-fn fsync_dir(d: &Path) -> Result<(), String> {
+pub(crate) fn fsync_dir(d: &Path) -> Result<(), String> {
     std::fs::File::open(d)
         .and_then(|f| f.sync_all())
         .map_err(|e| format!("fsync {}: {e}", d.display()))
+}
+
+/// `.store`, made (`0755`) when it is missing; an error unless it is a real directory.
+pub fn ensure_store_dir(cfg: &Config) -> Result<PathBuf, String> {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = store_dir(cfg);
+    match std::fs::DirBuilder::new().mode(0o755).create(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    }
+    if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        return Err(format!("{} is not a directory", dir.display()));
+    }
+    Ok(dir)
 }
 
 /// Pin base file `src` (whose SHA-256 the caller computed as `sha256`) as `<bases_dir>/.store/<sha256>.erofs`, so
@@ -1453,19 +1481,11 @@ fn fsync_dir(d: &Path) -> Result<(), String> {
 /// refused unless the copy's SHA-256 is `sha256`, `fsync`ed and renamed into place. A linked entry is the very inode
 /// `src` was: the caller checks that inode is still the one it hashed.
 pub fn pin_base(cfg: &Config, src: &Path, sha256: &str) -> Result<(PathBuf, Pinned), String> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
     if !valid_sha256(sha256) {
         return Err(format!("refusing to pin a base under {sha256:?}: not a SHA-256"));
     }
-    let dir = store_dir(cfg);
-    match std::fs::DirBuilder::new().mode(0o755).create(&dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(format!("{}: {e}", dir.display())),
-    }
-    if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
-        return Err(format!("{} is not a directory", dir.display()));
-    }
+    let dir = ensure_store_dir(cfg)?;
     let dst = dir.join(format!("{sha256}.erofs"));
     let existing = |dst: &Path| match std::fs::symlink_metadata(dst) {
         Ok(m) if m.is_file() => Ok(true),
@@ -1942,10 +1962,8 @@ mod tests {
 
     /// A stand-in `e2fsck` (shell script) that reports how it was run.
     fn probe(dir: &Path, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let p = dir.join("probe-e2fsck");
-        std::fs::write(&p, format!("#!/bin/sh\n{body}")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::tests::write_script(&p, body);
         p
     }
 

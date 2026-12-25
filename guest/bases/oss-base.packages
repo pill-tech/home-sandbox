@@ -17,6 +17,7 @@ sudo
 iproute2
 iputils-ping
 e2fsprogs
+erofs-utils
 procps
 util-linux
 less

@@ -23,6 +23,19 @@ pub enum Cmd {
     None,
     Required(usize),
     Optional(usize),
+    /// Only when the first positional is this word; without it, `None`.
+    After(&'static str, usize),
+}
+
+impl Cmd {
+    /// What holds with these positionals so far.
+    fn given(self, pos: &[String]) -> Cmd {
+        match self {
+            Cmd::After(word, n) if pos.first().is_some_and(|p| p == word) => Cmd::Required(n),
+            Cmd::After(..) => Cmd::None,
+            c => c,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -168,6 +181,18 @@ pub const SPECS: &[Spec] = &[
         usage: "hsbx destroy <ID|NAME> [--force]",
     },
     Spec {
+        name: "bulk-kill",
+        opts: &[
+            ("--label", None, Kind::Multi),
+            ("--state", None, Kind::Multi),
+            ("--dry-run", None, Kind::Flag),
+            ("--force", None, Kind::Flag),
+        ],
+        pos: (0, 0),
+        cmd: Cmd::None,
+        usage: "hsbx bulk-kill --label K=V [--label K=V]... [--state S]... [--dry-run] [--force]",
+    },
+    Spec {
         name: "persist",
         opts: &[],
         pos: (1, 2),
@@ -197,11 +222,80 @@ pub const SPECS: &[Spec] = &[
                 entries themselves for the whole workspace) | hsbx cp <LOCAL_SRC> <ID|NAME>:<REMOTE_DIR>",
     },
     Spec {
-        name: "bases",
-        opts: &[],
-        pos: (0, 1),
+        name: "fs",
+        opts: &[
+            ("--follow", None, Kind::Flag),
+            ("--recursive", Some("-r"), Kind::Flag),
+            ("--max-depth", None, Kind::Value),
+            ("--limit", None, Kind::Value),
+            ("--cursor", None, Kind::Value),
+            ("--offset", None, Kind::Value),
+            ("--output", Some("-o"), Kind::Value),
+            ("--input", Some("-i"), Kind::Value),
+            ("--mode", None, Kind::Value),
+            ("--parents", Some("-p"), Kind::Flag),
+            ("--append", None, Kind::Flag),
+            ("--exclusive", None, Kind::Flag),
+            ("--overwrite", None, Kind::Flag),
+            ("--force", Some("-f"), Kind::Flag),
+        ],
+        pos: (2, 4),
         cmd: Cmd::None,
-        usage: "hsbx bases [list|gc]",
+        usage: "hsbx fs stat <ID|NAME> <PATH> [--follow] \
+                | fs ls <ID|NAME> [PATH] [--recursive] [--max-depth N] [--limit N] [--cursor C] \
+                | fs read <ID|NAME> <PATH> [--offset N] [--limit N] [-o FILE|-] \
+                | fs write <ID|NAME> <PATH> [-i FILE|-] [--mode OCTAL] [--parents] [--append] [--exclusive] \
+                | fs mkdir <ID|NAME> <PATH> [--parents] [--mode OCTAL] \
+                | fs mv <ID|NAME> <FROM> <TO> [--overwrite] \
+                | fs rm <ID|NAME> <PATH> [--recursive] [--force] \
+                | fs watch <ID|NAME> [PATH] [--recursive] [--max-depth N]",
+    },
+    Spec {
+        name: "proc",
+        opts: &[
+            ("--cwd", None, Kind::Value),
+            ("--env", None, Kind::Multi),
+            ("--buffer", None, Kind::Value),
+            ("--retain", None, Kind::Value),
+            ("--no-stdin", None, Kind::Flag),
+            ("--running", None, Kind::Flag),
+            ("--cursor", None, Kind::Value),
+            ("--no-follow", None, Kind::Flag),
+            ("--eof", None, Kind::Flag),
+            ("--input", Some("-i"), Kind::Value),
+            ("--force", Some("-f"), Kind::Flag),
+        ],
+        pos: (2, 4),
+        cmd: Cmd::After("start", 2),
+        usage: "hsbx proc start <ID|NAME> [--cwd DIR] [--env K=V]... [--buffer BYTES] [--retain S] [--no-stdin] [--] \
+                <CMD...> \
+                | proc ls <ID|NAME> [--running] \
+                | proc status <ID|NAME> <PROC_ID> \
+                | proc attach <ID|NAME> <PROC_ID> [--cursor N] [--no-follow] \
+                | proc stdin <ID|NAME> <PROC_ID> [--eof] [-i FILE|-] \
+                | proc signal <ID|NAME> <PROC_ID> <SIGNAL> \
+                | proc rm <ID|NAME> <PROC_ID> [--force]",
+    },
+    Spec {
+        name: "bases",
+        opts: &[
+            ("--from-image", None, Kind::Value),
+            ("--replace", None, Kind::Flag),
+            ("--builder-base", None, Kind::Value),
+            ("--platform", None, Kind::Value),
+            SIZE[1],
+            SIZE[2],
+            SIZE[3],
+            ("--timeout", None, Kind::Value),
+            ("--registry-user", None, Kind::Value),
+            ("--registry-pass-stdin", None, Kind::Flag),
+            ("--registry-token-stdin", None, Kind::Flag),
+        ],
+        pos: (0, 2),
+        cmd: Cmd::None,
+        usage: "hsbx bases [list | gc | build [NAME] --from-image <OCI_REF> [--replace] [--builder-base B] \
+                [--platform P] [--vcpu N] [--mem MIB] [--disk GIB] [--timeout S] [--registry-user U] \
+                [--registry-pass-stdin] [--registry-token-stdin]]",
     },
     Spec {
         name: "warm",
@@ -209,6 +303,57 @@ pub const SPECS: &[Spec] = &[
         pos: (0, 3),
         cmd: Cmd::None,
         usage: "hsbx warm [list | save <ID|NAME> <WARM_NAME> [--replace] [--allow-slow-freeze] | delete <WARM_NAME>]",
+    },
+    Spec {
+        name: "bench",
+        opts: &[
+            ("--suite", None, Kind::Value),
+            SIZE[0],
+            SIZE[1],
+            SIZE[2],
+            SIZE[3],
+            ("--iterations", None, Kind::Value),
+            ("--concurrency", None, Kind::Value),
+            ("--density-count", None, Kind::Value),
+            ("--active-cmd", None, Kind::Value),
+            ("--out", None, Kind::Value),
+            ("--keep-on-error", None, Kind::Flag),
+        ],
+        pos: (0, 0),
+        cmd: Cmd::None,
+        usage: "hsbx bench [--suite lifecycle|burst|density|all] [--base NAME] [--vcpu N] [--mem MIB] [--disk GIB] \
+                [--iterations N] [--concurrency N] [--density-count N] [--active-cmd CMD] [--out PATH] \
+                [--keep-on-error] [--json]",
+    },
+    Spec {
+        name: "token",
+        opts: &[
+            ("--name", None, Kind::Value),
+            ("--scope", None, Kind::Multi),
+            ("--sandbox", None, Kind::Value),
+            ("--label", None, Kind::Multi),
+            ("--ttl", None, Kind::Value),
+            ("--never-expires", None, Kind::Flag),
+            ("--all", None, Kind::Flag),
+        ],
+        pos: (0, 2),
+        cmd: Cmd::None,
+        usage: "hsbx token [ls [--all] | create --name NAME --scope SCOPE[,SCOPE]... [--sandbox ID|NAME] \
+                [--label K=V]... [--ttl SECONDS|30m|24h|7d] [--never-expires] | revoke <TOKEN_ID>]",
+    },
+    Spec {
+        name: "mcp",
+        opts: &[
+            ("--read-only", None, Kind::Flag),
+            ("--allow-tools", None, Kind::Multi),
+            ("--deny-tools", None, Kind::Multi),
+            ("--sandbox", None, Kind::Value),
+            ("--max-output-bytes", None, Kind::Value),
+        ],
+        pos: (0, 0),
+        cmd: Cmd::None,
+        usage: "hsbx mcp [--read-only] [--allow-tools A,B]... [--deny-tools A,B]... [--sandbox ID|NAME] \
+                [--max-output-bytes N]",
     },
     Spec {
         name: "init",
@@ -365,9 +510,9 @@ pub fn parse(args: &[String]) -> Result<Parsed, Fail> {
             continue;
         }
         if dashes {
-            match spec.cmd {
-                Cmd::None => o.pos.push(a.clone()),
+            match spec.cmd.given(&o.pos) {
                 Cmd::Required(_) | Cmd::Optional(_) => o.cmd.push(a.clone()),
+                _ => o.pos.push(a.clone()),
             }
             i += 1;
             continue;
@@ -422,7 +567,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, Fail> {
                 format!("{n} for {}; usage: {}", spec.name, spec.usage),
             ));
         }
-        match spec.cmd {
+        match spec.cmd.given(&o.pos) {
             Cmd::Required(after) | Cmd::Optional(after) if o.pos.len() == after => o.cmd.push(a.clone()),
             _ => o.pos.push(a.clone()),
         }
@@ -432,7 +577,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, Fail> {
     if o.pos.len() < lo || o.pos.len() > hi {
         return Err(Fail::usage("bad_args", format!("usage: {}", spec.usage)));
     }
-    if matches!(spec.cmd, Cmd::Required(_)) && o.cmd.is_empty() {
+    if matches!(spec.cmd.given(&o.pos), Cmd::Required(_)) && o.cmd.is_empty() {
         return Err(Fail::usage("no_command", format!("usage: {}", spec.usage)));
     }
     Ok(Parsed::Run {
@@ -494,6 +639,23 @@ mod tests {
         assert_eq!(o.value("--output"), Some("out.tar.zst"));
     }
 
+    /// `proc start` ends its own options at the command; the other `proc` actions take no command at all.
+    #[test]
+    fn only_proc_start_takes_a_command() {
+        let (g, _, o) = run("proc start box --env A=1 make --json -j4");
+        assert_eq!((g.json, o.pos.len()), (false, 2));
+        assert_eq!(o.cmd, ["make", "--json", "-j4"]);
+        let (_, _, o) = run("proc start box -- --weird");
+        assert_eq!(o.cmd, ["--weird"]);
+        let (g, _, o) = run("proc signal box proc_1 TERM --json");
+        assert_eq!((g.json, o.cmd.len()), (true, 0));
+        assert_eq!(o.pos, ["signal", "box", "proc_1", "TERM"]);
+        let (_, _, o) = run("fs rm box -- -file");
+        assert_eq!(o.pos, ["rm", "box", "-file"]);
+        assert_eq!(p("proc start box").unwrap_err().code, "no_command");
+        assert_eq!(p("proc ls").unwrap_err().code, "bad_args");
+    }
+
     #[test]
     fn doctor_smoke_flags() {
         let (_, name, o) = run("doctor");
@@ -518,6 +680,8 @@ mod tests {
             ("run", "no_command"),
             ("ls --state", "missing_value"),
             ("destroy x --force=yes", "bad_option"),
+            ("bases build a b", "bad_args"),
+            ("bases build --registry-pass x", "unknown_option"),
         ] {
             match p(s) {
                 Err(f) => assert_eq!((f.code.as_str(), f.exit), (code, 2), "{s}"),

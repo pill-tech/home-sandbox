@@ -34,10 +34,12 @@ ALIAS = {"PTP_KVM": "PTP_1588_CLOCK_KVM", "CGROUP_NS": "CGROUPS"}
 # Phase 5f: the balloon statistics home-sandboxd's page-cache reclaim reads (`oom_kill`, `alloc_stall`, faults) are vm
 # event counters; without VM_EVENT_COUNTERS they silently read 0 and the controller's OOM / stall guards go blind.
 PHASE5 = ["PAGE_REPORTING", "VM_EVENT_COUNTERS"]
+# sbx-init mounts binfmt_misc for multi-arch Docker emulation and skips it silently on a kernel without it.
+GUEST_INIT = ["BINFMT_MISC"]
 
 
 def spec_symbols():
-    return [ALIAS.get(s, s) for s in SPEC] + PHASE5
+    return [ALIAS.get(s, s) for s in SPEC] + PHASE5 + GUEST_INIT
 
 
 def fragment_symbols(path):

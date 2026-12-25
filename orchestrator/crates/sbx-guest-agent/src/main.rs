@@ -1,14 +1,22 @@
-//! sbx-guest-agent [--port 5252] [--unix PATH] [--sync-root /workspace] [--no-poweroff]
+//! sbx-guest-agent [--port 5252] [--unix PATH] [--sync-root /workspace] [--no-poweroff] [--oci-runtime-stdin]
+//!
+//! `--oci-runtime-stdin`: stdin is the base's `oci-runtime.json`, as PID 1 read it from the read-only base (see `init`);
+//! without a usable one the agent does not start.
 //!
 //! Listens on AF_VSOCK VMADDR_CID_ANY:<port> (default 5252) inside a Firecracker microVM; `--unix PATH`
 //! listens on a Unix socket instead (tests / development only).
+//!
+//! sbx-guest-agent build-oci --image REF [OPTIONS]    build an EROFS base from an OCI image (see `oci_build`)
+//! sbx-init | sbx-guest-agent --init                  PID 1 of a base built that way (see `init`)
 
+use sbx_guest_agent::oci_runtime::OciRuntime;
 use sbx_guest_agent::{serve_conn, spawn_thread, AgentConfig};
 use std::io;
-use std::os::fd::FromRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::thread;
 
 fn usage() -> ExitCode {
@@ -89,7 +97,29 @@ fn spawn_conn(s: UnixStream, cfg: &AgentConfig) {
     });
 }
 
+/// The image metadata PID 1 left on stdin; then stdin is `/dev/null`, as for any daemon.
+fn runtime_from_stdin() -> Result<OciRuntime, String> {
+    let rt = OciRuntime::from_reader(io::stdin().lock())?;
+    let null = std::fs::File::open("/dev/null").map_err(|e| format!("/dev/null: {e}"))?;
+    // SAFETY: dup2 on valid fds.
+    if unsafe { libc::dup2(null.as_raw_fd(), 0) } < 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    Ok(rt)
+}
+
 fn main() -> ExitCode {
+    let mut argv = std::env::args_os().map(|a| a.to_string_lossy().into_owned());
+    let (argv0, first) = (argv.next(), argv.next());
+    if sbx_guest_agent::init::wanted(argv0.as_deref(), first.as_deref()) {
+        return ExitCode::from(sbx_guest_agent::init::main());
+    }
+    if first.as_deref() == Some("build-oci") {
+        return ExitCode::from(sbx_guest_agent::oci_build::main(argv));
+    }
+    // PID 1 of an OCI base starts it through `/proc/self/exe`, and the kernel would call it `exe`.
+    // SAFETY: PR_SET_NAME reads a NUL-terminated string of at most 16 bytes.
+    unsafe { libc::prctl(libc::PR_SET_NAME, c"sbx-guest-agent".as_ptr()) };
     let mut port = sbx_proto::AGENT_PORT;
     let mut unix: Option<PathBuf> = None;
     let mut cfg = AgentConfig::default();
@@ -109,6 +139,13 @@ fn main() -> ExitCode {
                 None => return usage(),
             },
             "--no-poweroff" => cfg.power_off = false,
+            "--oci-runtime-stdin" => match runtime_from_stdin() {
+                Ok(rt) => cfg.oci_runtime = Some(Arc::new(rt)),
+                Err(e) => {
+                    eprintln!("sbx-guest-agent: the image's runtime metadata: {e}");
+                    return ExitCode::FAILURE;
+                }
+            },
             "--version" => {
                 println!("sbx-guest-agent {}", env!("CARGO_PKG_VERSION"));
                 return ExitCode::SUCCESS;

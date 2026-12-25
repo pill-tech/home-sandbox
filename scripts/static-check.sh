@@ -7,13 +7,13 @@
 #   5. systemd unit lint (scripts/lib/unit_lint.py) of the installers' units (templates linted as rendered)
 #   6. secret scan of every tracked file (scripts/lib/secret_scan.py)
 #   7. open-source hygiene (scripts/lib/oss_hygiene.py): its self-test, the core's Pill check, and the site /
-#      personal identifier check over every tracked file
+#      personal identifier check over every tracked file; the SDKs' generated types against api/openapi.yaml
 #   8. pins and contracts: every pins file well-formed, each digest in exactly one pins file and copied nowhere,
 #      kernel/check-kconfig.py's self-test, the zot config renderer, the guest init (sbx-init) contracts, the egress
 #      profiles, the host installer and its units, the optional plugin's invariants
 #   9. executable bits, no `set -x` (it could print secrets)
 #  10. cargo fmt --check and cargo clippy --workspace --all-targets -D warnings (--no-cargo: the caller runs cargo)
-# Needs: bash, git, python3, shellcheck; dash and busybox when installed; cargo unless --no-cargo.
+# Needs: bash, git, python3 with PyYAML, shellcheck; dash and busybox when installed; cargo unless --no-cargo.
 set -uo pipefail
 CARGO=1
 for a in "$@"; do
@@ -102,6 +102,9 @@ else bad "oss hygiene: Pill or site identifiers in the core (scripts/lib/oss_hyg
 if python3 -I scripts/lib/oss_hygiene.py --site-check "${FILES[@]}"; then ok "oss hygiene: no site or personal identifier in any of ${#FILES[@]} tracked files"
 else bad "oss hygiene: site or personal identifiers (scripts/lib/oss_hygiene.py --site-check)"; fi
 
+# The SDKs' wire types are what scripts/generate-sdks.py makes of api/openapi.yaml.
+if python3 -I scripts/generate-sdks.py --check; then ok "SDK types up to date with api/openapi.yaml"; else bad "SDK types out of date: run scripts/generate-sdks.py"; fi
+
 # 8. pins: one value, one file
 P2=host/versions-phase2.env PT=guest/versions-oss-toolchains.env PO=guest/versions-oss.env
 PP=guest/packs/pill/versions-pill.env PV=provision/versions.env
@@ -166,6 +169,12 @@ sed -n '/^stage2() {$/,/^}$/p' "$I" | grep -qx '  dev_links /dev' || { bad "sbx-
 [ "$dl" = 0 ] || ok "sbx-init Stage 2 makes /dev/fd + /dev/std{in,out,err}"
 sed -n '/^stage2() {$/,/^}$/p' "$I" | sed -n '/^  nofile 65536$/,$p' | grep -q 'exec /usr/bin/tini' &&
   ok "sbx-init Stage 2 raises RLIMIT_NOFILE to 65536 before tini" || bad "sbx-init: nofile 65536 not called in stage2 before tini"
+sed -n '/^stage2() {$/,/^}$/p' "$I" | sed -n '/^  hosts \/etc\/hosts$/,$p' | grep -q 'exec /usr/bin/tini' &&
+  ok "sbx-init Stage 2 gives /etc/hosts localhost before tini" || bad "sbx-init: hosts /etc/hosts not called in stage2 before tini"
+sed -n '/^stage2() {$/,/^}$/p' "$I" | sed -n '/^  binfmt_misc \/proc\/sys\/fs\/binfmt_misc$/,$p' | grep -q 'exec /usr/bin/tini' &&
+  grep -q '^# binfmt-misc: Stage 2 mounts binfmt_misc' guest/build-oss-bases.sh &&
+  ok "sbx-init Stage 2 mounts binfmt_misc before tini, checked at build" ||
+  bad "sbx-init binfmt_misc: not called in stage2 before tini, or not checked by build-oss-bases.sh"
 s3=$(sed -n '/^stage3() {$/,/^}$/p' "$I")
 grep -qx '  if docker_autostart "$cmdline" /etc/home-sandbox/no-docker-autostart; then' <<<"$s3" &&
   grep -q 'if command -v dockerd >/dev/null 2>&1; then' <<<"$s3" &&
@@ -220,7 +229,7 @@ fi
 
 # 9. consistency
 for f in "${SH_BASH[@]}" "${SH_POSIX[@]}" "${PY[@]}"; do
-  case $f in tests/*/* | */lib/*) continue ;; esac  # sourced libraries and test modules
+  case $f in tests/*/* | */lib/* | sdk/*) continue ;; esac  # sourced libraries, test modules, the SDKs' modules
   [ -x "$f" ] || bad "$f is not executable"
 done
 if grep -nE '^[[:space:]]*set -[a-z]*x' "${SH_BASH[@]}" "${SH_POSIX[@]}"; then bad "set -x found (could print secrets)"; else ok "no set -x"; fi

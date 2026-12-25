@@ -4,8 +4,10 @@
 use home_sandboxd::admission::RealProbe;
 use home_sandboxd::api::{router, AppState};
 use home_sandboxd::auth::Token;
-use home_sandboxd::backend::FirecrackerBackend;
+use home_sandboxd::backend::{Confinement, FirecrackerBackend};
+use home_sandboxd::cgroup::Cgroups;
 use home_sandboxd::config::{Config, DEFAULT_ENV_FILE};
+use home_sandboxd::confinement::{detect_landlock_abi, Landlock};
 use home_sandboxd::db::Db;
 use home_sandboxd::endpoint::Endpoints;
 use home_sandboxd::manager::{Manager, VmUser};
@@ -145,6 +147,10 @@ fn main() -> ExitCode {
         Ok(t) => t,
         Err(e) => return die(e),
     };
+    let landlock = match Landlock::resolve(cfg.vmm_landlock, detect_landlock_abi()) {
+        Ok(l) => l,
+        Err(e) => return die(e),
+    };
     if check {
         // Phase 5e: the resume ceilings too, so a rollout confirms 60 create / 72 resume from the binary itself.
         let (resume_max_vms, resume_ram, resume_vcpu) =
@@ -208,6 +214,13 @@ fn main() -> ExitCode {
             cfg.vms_dir.display(),
             cfg.spool_dir.display()
         );
+        // The delegated cgroup subtree can only be checked by the running unit itself, at startup.
+        println!(
+            "confinement: SBX_VMM_LANDLOCK={} ({}) SBX_VMM_CGROUP={}",
+            cfg.vmm_landlock.as_str(),
+            landlock_str(&landlock),
+            cfg.vmm_cgroup.as_str()
+        );
         for w in cfg.probe_fs_warnings() {
             println!("warning: {w}");
         }
@@ -221,7 +234,7 @@ fn main() -> ExitCode {
         Ok(rt) => rt,
         Err(e) => return die(e),
     };
-    let res = rt.block_on(run(cfg, token, user));
+    let res = rt.block_on(run(cfg, token, user, landlock));
     // OSS Phase 2 (Step 4 P1-2): connections still open after the bounded shutdown, and the blocking work they feed,
     // never hold the exit (dropping the runtime would wait for every blocking task).
     rt.shutdown_timeout(std::time::Duration::from_secs(1));
@@ -231,7 +244,14 @@ fn main() -> ExitCode {
     }
 }
 
-async fn run(cfg: Config, token: Token, user: VmUser) -> Result<(), String> {
+fn landlock_str(l: &Landlock) -> String {
+    match l.abi() {
+        Some(abi) => format!("{}, ABI {abi}", l.as_str()),
+        None => l.as_str().to_string(),
+    }
+}
+
+async fn run(cfg: Config, token: Token, user: VmUser, landlock: Landlock) -> Result<(), String> {
     // #77 #1: SIGHUP never terminates the daemon, from the very first moment of run() (before the cold-store GC, the
     // reconcile and the endpoint setup): with endpoints it reloads their certificate, without them it is logged and
     // ignored. The certificate renewal HUPs the daemon whatever its configuration.
@@ -293,6 +313,21 @@ async fn run(cfg: Config, token: Token, user: VmUser) -> Result<(), String> {
         gc.removed_chunks,
         gc.removed_temp
     );
+    // The unit's delegated cgroup subtree, before anything below spawns a helper: the daemon moves into its own leaf.
+    let cgroups = Cgroups::setup(&cfg)?;
+    match landlock {
+        Landlock::Enforced { .. } => {}
+        Landlock::Off => eprintln!("home-sandboxd: warning: SBX_VMM_LANDLOCK=off: VMMs run without Landlock"),
+        Landlock::Unavailable => eprintln!(
+            "home-sandboxd: warning: this kernel has no Landlock: VMMs run without it (SBX_VMM_LANDLOCK=best-effort)"
+        ),
+    }
+    let stale = cgroups.tree().map_or(0, |t| t.remove_stale());
+    eprintln!(
+        "home-sandboxd: VMM confinement: landlock {}, cgroup v2 {} ({stale} stale cgroups removed)",
+        landlock_str(&landlock),
+        cgroups.as_str()
+    );
     let db = Db::open(&cfg.db_path)?;
     let runner = Arc::new(RealRunner);
     let rep = reconcile(&cfg, &db, runner.as_ref())?;
@@ -301,7 +336,14 @@ async fn run(cfg: Config, token: Token, user: VmUser) -> Result<(), String> {
          killed, {} TAPs removed, {} dirs removed, {} pinned neighbours removed, L2 table reset",
         rep.rows, rep.preserved_stopped, rep.pids, rep.taps, rep.dirs, rep.neighbours
     );
-    let backend = Arc::new(FirecrackerBackend::new(cfg.firecracker_bin.clone()));
+    let cut = home_sandboxd::base_build::sweep_temps(&cfg);
+    if cut > 0 {
+        eprintln!("home-sandboxd: {cut} temporary files of cut base builds removed");
+    }
+    let backend = Arc::new(FirecrackerBackend::new(
+        cfg.firecracker_bin.clone(),
+        Confinement { landlock, cgroups },
+    ));
     let bind = cfg.bind;
     let mgr = Manager::new(cfg, db, Arc::new(RealProbe), runner, backend, user, store);
     let _ = hup_target.set(mgr.endpoints.clone());

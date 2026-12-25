@@ -16,7 +16,7 @@ It is POSIX `sh` (runs under `dash`), so it needs no `bash` and no checkout.
 
 | Step | Result |
 |---|---|
-| Preflight | Linux x86_64, kernel 6.1+, `/dev/kvm` read-write, systemd, RAM, 20 GiB free at the pool, the sandbox subnet overlaps no route |
+| Preflight | Linux x86_64, kernel 6.1+ with Landlock active, `/dev/kvm` read-write, systemd, RAM, 20 GiB free at the pool, the sandbox subnet overlaps no route |
 | Packages | `apt-get update` once, then only what is missing: nftables, iproute2, e2fsprogs, erofs-utils, zstd, curl, uidmap, python3 (+ wireguard-tools, unbound) |
 | Release | `SHA256SUMS`, the tarball, Firecracker, the guest kernel and the chosen bases; every file checked before use |
 | Binaries | `/usr/local/bin` (`home-sandboxd`, `hsbx`, `firecracker`, ...), `/usr/local/sbin/home-sandbox-egress` |
@@ -25,6 +25,9 @@ It is POSIX `sh` (runs under `dash`), so it needs no `bash` and no checkout.
 | Services | `home-sandbox-egress.service`, `home-sandboxd.service`; the egress guard timer starts after the smoke test |
 | Smoke | `hsbx doctor --smoke` and a check that the isolation table's drop counters moved |
 | Summary | anything `home-sandbox-egress check` still warns about (for example Docker's `FORWARD DROP`) |
+
+A pool on a loop device must use direct I/O (`losetup --direct-io=on`); see
+[VMM confinement](architecture.md#vmm-confinement).
 
 ## Options
 

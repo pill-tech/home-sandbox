@@ -15,9 +15,9 @@
 # unless its one primary key has the pinned fingerprint. The Docker builds only COPY those checked files from dl/.
 # Each image is `docker export`ed without /.dockerenv, packed with `mkfs.erofs --tar=f -zzstd,level=6 -T0 -U <fixed
 # UUID from its name>`, extracted again with `fsck.erofs --extract` (no network) and checked: the guest contract
-# (sbx-init with its dev links, nofile, docker_autostart and dockerd guard; the static agent; no /.dockerenv; nothing
-# baked in /opt, /usr/local/bin or /etc/sysctl.d beyond the base's own tools), the base's own contract, then the
-# extracted tree is imported as a throwaway image and every tool's --version runs in it with --network none.
+# (sbx-init with its dev links, nofile, hosts, binfmt_misc, docker_autostart and dockerd guard; the static agent; no
+# /.dockerenv; nothing baked in /opt, /usr/local/bin or /etc/sysctl.d beyond the base's own tools), the base's own
+# contract, then the extracted tree is imported as a throwaway image and every tool's --version runs in it with --network none.
 # Writes DIR/NAME.erofs, DIR/SHA256SUMS and DIR/bases.tsv (name, bytes, unpacked bytes, sha256). Exit 0 only when
 # every requested base passed (`OSS-BASES PASS`).
 set -euo pipefail
@@ -96,7 +96,8 @@ has() { for b in "$@"; do [ -n "$(find /x/usr/local/bin /x/usr/bin /x/usr/sbin /
 hasnt() { for b in "$@"; do [ -z "$(find /x/usr/local/bin /x/usr/bin /x/usr/sbin /x/bin /x/sbin -maxdepth 1 -name "$b" 2>/dev/null | head -1)" ] || fail "$b must not be in $NAME"; done; }
 rm -rf /x && mkdir /x
 fsck.erofs --extract=/x "/img/$IMG" >/dev/null || fail "fsck.erofs could not extract $IMG"
-# The guest contract: sbx-init (POSIX sh, sysctl.d, dev links, nofile before tini, docker_autostart with the dockerd guard).
+# The guest contract: sbx-init (POSIX sh, sysctl.d, dev links, nofile, hosts and binfmt_misc before tini, docker_autostart
+# with the dockerd guard).
 i=/x/sbin/sbx-init
 [ -f "$i" ] && [ "$(stat -c '%a %u %g' "$i")" = "755 0 0" ] && head -1 "$i" | grep -q '^#!/bin/sh' || fail "/sbin/sbx-init"
 sh -n "$i" || fail "sbx-init is not valid sh"
@@ -123,12 +124,70 @@ for c in "ro quiet:$n" "ro quiet:$m" "sbx.docker=1:$m" "sbx.docker=0:$n" "sbx.do
 done' _ "$w") || fail "docker_autostart() failed"
 [ "$out" = "1 0 1 0 0 " ] || fail "docker_autostart: unexpected answers: $out"
 rm -rf "$w"
+# hosts: Stage 2 gives /etc/hosts localhost and the guest's own name (docker's export packs a 0-byte file). Run the
+# image's own hosts() twice on each scratch file: an empty (0755, as exported) or missing one gets exactly the two
+# lines, 0644; one that maps localhost is left as it is; one that does not keeps its lines and gets the two appended; a
+# path it cannot write only logs. Stage 2 must call it before it execs tini.
+ho=$(mktemp -d)
+sed -n '/^hosts() {$/,/^}$/p' /x/sbin/sbx-init >"$ho/fn"
+[ -s "$ho/fn" ] || fail "sbx-init has no hosts()"
+sed -n '/^stage2() {$/,/^}$/p' /x/sbin/sbx-init | sed -n '/^  hosts \/etc\/hosts$/,$p' | grep -q 'exec /usr/bin/tini' ||
+  fail "sbx-init Stage 2 does not call hosts /etc/hosts before tini"
+printf '127.0.0.1 localhost sbx\n::1 localhost ip6-localhost ip6-loopback\n' >"$ho/want"
+: >"$ho/empty" && chmod 0755 "$ho/empty"
+printf '10.0.0.9 db\n127.0.0.1\tmybox localhost # mine\n' >"$ho/custom" && cp "$ho/custom" "$ho/custom.want"
+printf '#127.0.0.1 localhost\n127.0.0.1 localhost.example\n10.0.0.9 db' >"$ho/partial"
+{ cat "$ho/partial"; echo; cat "$ho/want"; } >"$ho/partial.want"
+for f in empty missing custom partial; do
+  out=$(sh -c 'set -u; log() { echo "LOG $*"; }; . "$1/fn"; hosts "$1/$2" && hosts "$1/$2"' _ "$ho" "$f" 2>&1) ||
+    fail "hosts() failed on the $f file: $out"
+  [ -z "$out" ] || fail "hosts() on the $f file said: $out"
+done
+for f in empty missing; do
+  cmp -s "$ho/$f" "$ho/want" || fail "hosts: the $f file is not exactly the two localhost lines"
+  [ -n "$(find "$ho/$f" -perm 0644)" ] || fail "hosts: the $f file is not 0644"
+done
+cmp -s "$ho/custom" "$ho/custom.want" || fail "hosts: a file that maps localhost was changed"
+cmp -s "$ho/partial" "$ho/partial.want" || fail "hosts: a file without localhost is not its own lines + the two"
+out=$(sh -c 'set -u; log() { echo "LOG $*"; }; . "$1/fn"; hosts "$1/none/hosts"' _ "$ho" 2>&1) || fail "hosts() is fatal on a failure"
+[ "$out" = "LOG hosts: could not write $ho/none/hosts" ] || fail "hosts: unexpected output on a failure: $out"
+rm -rf "$ho"
+# hosts-end
+# binfmt-misc: Stage 2 mounts binfmt_misc, so handlers a container registers (qemu for linux/arm64) outlive it. Run the
+# image's own binfmt_misc() with mountpoint and mount stubbed (no privilege needed): a missing directory (a kernel
+# without it) and a mounted one do nothing; an unmounted one is mounted once, with exactly these arguments; a failed
+# mount only logs. Stage 2 must call it before it execs tini.
+bm=$(mktemp -d)
+sed -n '/^binfmt_misc() {$/,/^}$/p' /x/sbin/sbx-init >"$bm/fn"
+[ -s "$bm/fn" ] || fail "sbx-init has no binfmt_misc()"
+sed -n '/^stage2() {$/,/^}$/p' /x/sbin/sbx-init | sed -n '/^  binfmt_misc \/proc\/sys\/fs\/binfmt_misc$/,$p' | grep -q 'exec /usr/bin/tini' ||
+  fail "sbx-init Stage 2 does not call binfmt_misc /proc/sys/fs/binfmt_misc before tini"
+mkdir "$bm/dir"
+bm_run() { # bm_run DIR MOUNTED MOUNT_RC: call it twice; a mount that succeeds makes DIR a mountpoint
+  sh -c 'set -u; log() { echo "LOG $*"; }; . "$1/fn"; dir=$2 mounted=$3 mount_rc=$4
+mountpoint() { [ "$*" = "-q $dir" ] && [ "$mounted" = 1 ]; }
+mount() { echo "MOUNT $*"; [ "$mount_rc" = 0 ] || { echo "mount: denied" >&2; return "$mount_rc"; }; mounted=1; }
+binfmt_misc "$dir"; echo "rc=$?"; binfmt_misc "$dir"; echo "rc=$?"' _ "$bm" "$@" 2>&1
+}
+bm_mount="MOUNT -n -t binfmt_misc -o nosuid,nodev,noexec binfmt_misc $bm/dir"
+bm_log="LOG binfmt_misc: could not mount $bm/dir"
+out=$(bm_run "$bm/none" 0 0) || fail "binfmt_misc() failed on a missing directory: $out"
+[ "$out" = "$(printf 'rc=0\nrc=0')" ] || fail "binfmt_misc: a missing directory is not a silent no-op: $out"
+out=$(bm_run "$bm/dir" 1 0) || fail "binfmt_misc() failed on a mounted directory: $out"
+[ "$out" = "$(printf 'rc=0\nrc=0')" ] || fail "binfmt_misc: a mounted directory is not a silent no-op: $out"
+out=$(bm_run "$bm/dir" 0 0) || fail "binfmt_misc() failed on an unmounted directory: $out"
+[ "$out" = "$(printf '%s\nrc=0\nrc=0' "$bm_mount")" ] || fail "binfmt_misc: not mounted once with the expected arguments: $out"
+out=$(bm_run "$bm/dir" 0 32) || fail "binfmt_misc() is fatal on a failed mount: $out"
+[ "$out" = "$(printf '%s\n%s\nrc=0\n%s\n%s\nrc=0' "$bm_mount" "$bm_log" "$bm_mount" "$bm_log")" ] ||
+  fail "binfmt_misc: a failed mount does not only log: $out"
+rm -rf "$bm"
+# binfmt-misc-end
 a=/x/usr/local/bin/sbx-guest-agent
 [ -f "$a" ] && [ "$(stat -c '%a %u %g' "$a")" = "755 0 0" ] || fail "sbx-guest-agent is not a 0755 root:root file"
 file "$a" | grep -Eq 'statically linked|static-pie linked' || fail "sbx-guest-agent is not a static binary"
 for d in /mnt/rw /mnt/lower /mnt/root /workspace; do [ -d "/x$d" ] || fail "$d missing"; done
 # /etc/hostname, /etc/hosts and /etc/resolv.conf are docker's own (bind-mounted at build, empty in the export):
-# sbx-init Stage 2 sets the hostname and writes resolv.conf at boot, as for the site bases.
+# sbx-init Stage 2 sets the hostname and writes hosts and resolv.conf at boot, as for the site bases.
 [ ! -e /x/.dockerenv ] || fail "/.dockerenv was packed (a container build artifact)"
 [ -z "$(ls -A /x/var/lib/docker 2>/dev/null)" ] || fail "/var/lib/docker is not empty (no images may be baked in)"
 [ -z "$(ls -A /x/var/lib/containerd 2>/dev/null)" ] || fail "/var/lib/containerd is not empty (no images may be baked in)"
@@ -156,13 +215,13 @@ case $NAME in
     ;;
   docker) [ ! -e "$mk" ] && [ ! -L "$mk" ] || fail "no-docker-autostart on docker (dockerd must autostart)" ;;
 esac
-has git curl wget jq rg fd rsync ssh zstd xz tar ip ping tini sudo mkfs.ext4 sysctl mountpoint pivot_root chroot less file
+has git curl wget jq rg fd rsync ssh zstd xz tar ip ping tini sudo mkfs.ext4 mkfs.erofs fsck.erofs sysctl mountpoint pivot_root chroot less file
 [ -L /x/usr/local/bin/fd ] && [ "$(readlink /x/usr/local/bin/fd)" = /usr/bin/fdfind ] || fail "fd is not a link to fdfind"
 case $NAME in
   dev | docker)
     has gcc g++ make cmake pkg-config python3 pip3 sqlite3 unzip go gofmt node npm npx corepack pnpm bun bunx uv uvx rustc cargo rustfmt cargo-clippy
     grep -q "^go$GO_VERSION" /x/usr/local/go/VERSION || fail "Go is not $GO_VERSION"
-    grep -qx 'GOTOOLCHAIN=local' /x/usr/local/go/go.env || fail "GOTOOLCHAIN is not local"
+    grep -qx 'GOTOOLCHAIN=auto' /x/usr/local/go/go.env || fail "GOTOOLCHAIN is not auto"
     [ -x /x/opt/node/24/bin/node ] || fail "/opt/node/24"
     [ -n "$(find /x/root/.cache/node/corepack -type d -name "$PNPM_VERSION" 2>/dev/null | head -1)" ] || fail "pnpm $PNPM_VERSION not in the corepack cache"
     [ -f /x/usr/include/sqlite3.h ] || fail "libsqlite3-dev"
@@ -207,6 +266,8 @@ fail() { echo "probe: FAIL $*"; exit 1; }
 v() { o=$("$@" 2>&1) || fail "$* failed: $o"; echo "  $*: $(printf '%s\n' "$o" | head -1)"; }
 v git --version; v curl --version; v wget --version; v jq --version; v rg --version; v fd --version
 v rsync --version; v ssh -V; v zstd --version; v ip -V; v tini --version
+# What `sbx-guest-agent build-oci` packs with (erofs-utils 1.7 has no --version, nor zstd: then it takes lz4hc).
+v sh -c 'mkfs.erofs --help 2>&1 | grep -wE "zstd|lz4hc"'
 v sh -c 'sudo --version 2>/dev/null'  # (sudo warns that the throwaway container's name does not resolve)
 case $NAME in
   dev | docker)

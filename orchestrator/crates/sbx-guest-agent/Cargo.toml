@@ -18,6 +18,13 @@ path = "src/main.rs"
 sbx-proto = { path = "../sbx-proto" }
 libc.workspace = true
 tar = { version = "0.4", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+# `build-oci` (src/oci_build.rs): OCI layers and digests. All compiled in: the agent stays one static binary.
+base64 = "0.22"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+sha2 = "0.10"
+zstd = { version = "0.13", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"

@@ -59,11 +59,13 @@ fn opts<'a>(name: &'a str) -> SaveOpts<'a> {
         name,
         base_image: "generic",
         base_sha256: "ab",
+        scrub_targets: ScrubTargets::default(),
         level: 3,
         max_compressed: None,
         check: None,
         threads: 4,
         replace: false,
+        commit_guard: None,
     }
 }
 
@@ -919,4 +921,68 @@ fn a_collection_stops_once_the_store_is_poisoned_mid_loop() {
     let s = Store::open(&d.path().join("cold")).unwrap();
     s.gc().unwrap();
     assert!(chunk_files(&s).is_empty());
+}
+
+/// `commit_guard`: a refusal leaves nothing behind; what it returns is held until the name is there.
+#[test]
+fn the_commit_guard_refuses_or_is_held_through_the_commit() {
+    let d = tempfile::tempdir().unwrap();
+    let s = Store::open(&d.path().join("cold")).unwrap();
+    let a = d.path().join("a");
+    disk(&a, 8 * MIB, &[(0, noise(MIB as usize, 95))]);
+    let refuse = || Err::<Box<dyn std::any::Any>, _>(SnapError::Busy("taken".into()));
+    let mut o = opts("w");
+    o.commit_guard = Some(&refuse);
+    assert_eq!(s.save(&a, &o).unwrap_err(), SnapError::Busy("taken".into()));
+    assert!(s.get("w").unwrap().is_none());
+    assert_eq!(chunk_files(&s).len(), 0, "the refused save collected its chunks");
+
+    struct Held(Arc<Store>, Arc<Mutex<Vec<bool>>>);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            let there = self.0.get("w").unwrap().is_some();
+            self.1.lock().unwrap().push(there);
+        }
+    }
+    let log: Arc<Mutex<Vec<bool>>> = Default::default();
+    let hold = || Ok::<Box<dyn std::any::Any>, _>(Box::new(Held(s.clone(), log.clone())));
+    o.commit_guard = Some(&hold);
+    s.save(&a, &o).unwrap();
+    assert_eq!(*log.lock().unwrap(), [true], "let go before the commit");
+}
+
+/// What the disk carries is in the manifest, as it was given; one from before says nothing, and still opens.
+#[test]
+fn scrub_targets_stay_with_the_warm_base() {
+    let d = tempfile::tempdir().unwrap();
+    let s = Store::open(&d.path().join("cold")).unwrap();
+    let a = d.path().join("a");
+    disk(&a, 8 * MIB, &[(0, noise(MIB as usize, 96))]);
+    let mut o = opts("w");
+    o.scrub_targets = ScrubTargets {
+        homes: vec!["/var/app_home".into()],
+        cred_paths: vec!["/usr/local/cargo/credentials.toml".into()],
+        cred_table_version: 7,
+    };
+    s.save(&a, &o).unwrap();
+    s.save(&a, &opts("plain")).unwrap();
+    let text = |n: &str| fs::read_to_string(s.manifest_path(n)).unwrap();
+    assert!(!text("plain").contains("scrub_targets"), "as it always was");
+    assert!(s.read_manifest("plain").unwrap().scrub_targets.is_empty());
+    drop(s);
+    let s = Store::open(&d.path().join("cold")).unwrap();
+    assert_eq!(s.read_manifest("w").unwrap().scrub_targets, o.scrub_targets);
+    assert_eq!(
+        s.pin_manifest("w").unwrap().manifest.scrub_targets,
+        o.scrub_targets
+    );
+    // One written without the version still opens, and does not claim one.
+    let p = s.manifest_path("w");
+    let old = fs::read_to_string(&p)
+        .unwrap()
+        .replace(r#","cred_table_version":7"#, "");
+    assert!(!old.contains("cred_table_version"), "{old}");
+    fs::write(&p, old).unwrap();
+    let t = s.read_manifest("w").unwrap().scrub_targets;
+    assert_eq!((t.homes, t.cred_table_version), (o.scrub_targets.homes, 0));
 }

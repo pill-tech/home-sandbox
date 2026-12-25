@@ -1,6 +1,8 @@
 //! A small blocking HTTP/1.1 client for home-sandboxd's control plane (e.g. `http://100.64.0.10:7420`, plain HTTP
-//! over a tailnet). Every connection is bounded by [`CONNECT_TIMEOUT`] (350 ms), so an offline host, a dead Tailscale
-//! route or a refused port fails within half a second and Pill fails over. One request per connection (`Connection: close`);
+//! over a tailnet). Every connection is bounded by [`CONNECT_TIMEOUT`] (350 ms) unless the provider raises it for a
+//! host across a WAN (`PILL_SANDBOX_HOME_CONNECT_MS`, at most [`MAX_CONNECT_TIMEOUT`]), so by default an offline host, a
+//! dead Tailscale route or a refused port fails within half a second and Pill fails over. A request's connect never
+//! waits longer than the request itself may take. One request per connection (`Connection: close`);
 //! bodies by `Content-Length`, chunked, or to EOF. The bearer token is only ever written into the request; no error
 //! here holds it.
 
@@ -9,8 +11,13 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
-/// TCP connect timeout to the control plane.
+/// TCP connect timeout to the control plane, unless `PILL_SANDBOX_HOME_CONNECT_MS` gives another: a host on the LAN is
+/// given up on within half a second.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_millis(350);
+/// The most `PILL_SANDBOX_HOME_CONNECT_MS` may raise it to, for a host across a WAN (a cold Tailscale path, a lost SYN).
+pub const MAX_CONNECT_TIMEOUT: Duration = Duration::from_millis(5000);
+/// The least any socket timeout is: std refuses a zero one.
+const LEAST_WAIT: Duration = Duration::from_millis(1);
 /// Largest JSON answer read into memory.
 const MAX_JSON: u64 = 16 * 1024 * 1024;
 /// Largest response head (status line + headers).
@@ -112,7 +119,8 @@ pub struct Api {
     host: String,
     port: u16,
     token: String,
-    /// Connect timeout (tests may lower it; never raised past [`CONNECT_TIMEOUT`] in production).
+    /// Connect timeout, per address: [`CONNECT_TIMEOUT`], or what `PILL_SANDBOX_HOME_CONNECT_MS` gives (at most
+    /// [`MAX_CONNECT_TIMEOUT`]). A request that may take less than this connects within its own time instead.
     pub connect: Duration,
 }
 
@@ -184,11 +192,18 @@ impl Api {
         Ok(a)
     }
 
-    /// A TCP connection, each address tried within the connect timeout.
+    /// A TCP connection, each address tried within the connect timeout (`exec`'s WebSocket; a plain request is also
+    /// bounded by its own time, see [`Api::connect_within`]).
     pub fn connect(&self) -> Result<TcpStream, ApiError> {
+        self.connect_within(self.connect)
+    }
+
+    /// A TCP connection, each address tried within `timeout` (at least 1 ms).
+    pub fn connect_within(&self, timeout: Duration) -> Result<TcpStream, ApiError> {
+        let timeout = timeout.max(LEAST_WAIT);
         let mut last = None;
         for a in self.addrs()? {
-            match TcpStream::connect_timeout(&a, self.connect) {
+            match TcpStream::connect_timeout(&a, timeout) {
                 Ok(s) => {
                     let _ = s.set_nodelay(true);
                     return Ok(s);
@@ -201,13 +216,17 @@ impl Api {
             io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
                 format!(
                     "home-sandboxd at {a} did not accept a connection within {} ms",
-                    self.connect.as_millis()
+                    timeout.as_millis()
                 )
             }
             _ => format!("home-sandboxd at {a} is unreachable: {e}"),
         }))
     }
 
+    /// Connects and sends one request. `within` bounds the connect too, and what the connect took comes off the time
+    /// each write and read may then wait: a slow WAN connect does not give the request its whole time a second time.
+    /// When the connect used up all of it (a hostname whose first address is dead, say), nothing is sent: home-sandboxd
+    /// would start a sandbox whose answer nobody waits for.
     fn send(
         &self,
         method: &str,
@@ -215,8 +234,16 @@ impl Api {
         body: Option<&Value>,
         within: Duration,
     ) -> Result<TcpStream, ApiError> {
-        let mut s = self.connect()?;
-        let within = within.max(Duration::from_millis(1));
+        let started = Instant::now();
+        let mut s = self.connect_within(self.connect.min(within.max(LEAST_WAIT)))?;
+        let left = within.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return Err(ApiError::Network(format!(
+                "home-sandboxd: connecting took all of the request's {} ms, so it was not sent",
+                within.as_millis()
+            )));
+        }
+        let within = left.max(LEAST_WAIT);
         s.set_read_timeout(Some(within))
             .map_err(|e| io_error("socket", &e))?;
         s.set_write_timeout(Some(within))

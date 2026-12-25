@@ -172,3 +172,39 @@ async fn serve_exits_as_soon_as_the_persistent_shutdown_is_done() {
     let r = e.mgr.db().get(&p).unwrap().unwrap();
     assert_eq!((r.state.as_str(), r.needs_fsck), ("stopped", false));
 }
+
+/// A WebSocket exec whose client is being drained after the exit (it never answers the Close) does not hold the daemon
+/// up: `serve` returns while that drain still runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn serve_does_not_wait_for_a_websocket_exec_drain() {
+    use futures_util::SinkExt;
+    // One run whose shutdown fits in the drain proves it; a busy machine gets more tries.
+    for _ in 0..10 {
+        let e = env_with(|c| c.shutdown_grace_s = 5);
+        let id = create(&e, false).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (fire, sig) = signal();
+        let server = tokio::spawn(crate::shutdown::serve(
+            listener,
+            e.app.clone(),
+            e.mgr.clone(),
+            sig,
+        ));
+        let mut ws = ws_connect(addr, &id).await;
+        ws.send(ws_json(json!({"cmd": ["true"]}))).await.unwrap();
+        let (_, code, reason) = ws_collect_strict(&mut ws).await.unwrap();
+        assert_eq!(code, Some(0), "{reason}");
+        fire.send(()).unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(20), server)
+            .await
+            .expect("the daemon never exited")
+            .unwrap();
+        assert!(res.is_ok(), "{res:?}");
+        // Not counted yet: the drain is still running.
+        if ws_drain_totals(&e).await == (0, 0, 0) {
+            return;
+        }
+    }
+    panic!("the daemon waited for every drain");
+}

@@ -19,7 +19,8 @@
 //! files are removed inside the guest before the sandbox is `running`). `resume` boots a `stopped` sandbox again on its
 //! kept upper (pause sentinel, upper, base SHA-256 and admission checked first, its disk not counted twice), and
 //! `open_endpoint` gives a running sandbox's loopback service an HTTPS URL ([`crate::endpoint`]). Every teardown revokes
-//! the sandbox's endpoints. A pause sentinel (`SBX_PAUSE_FILE`) refuses `create` and `resume` only.
+//! the sandbox's endpoints; `revoke_endpoint` revokes one early. A pause sentinel (`SBX_PAUSE_FILE`) refuses `create` and
+//! `resume` only.
 //!
 //! Phase 5d: `stopped` (sleeping) sandboxes survive daemon restarts ([`crate::reconcile`]) and, when a `create` is
 //! refused on tier 2 only, the least recently used ones are evicted to make room ([`Manager::create`]).
@@ -52,18 +53,35 @@
 //! ephemeral VMM at once ([`Manager::kill_ephemeral_for_shutdown`]). Sandboxes may
 //! carry a unique `name` (usable wherever an id is, [`Manager::resolve_id`]) and labels; `PATCH` changes both, the TTL
 //! and the persistence ([`Manager::update`]).
+//!
+//! Lock order (an arrow: the right one may be taken while the left one is held):
+//!
+//! - sandbox lock (one async mutex per id, [`Manager::lock_for`]) -> `procs` -> `locks`
+//! - sandbox lock -> `db`
+//!
+//! Never the other way round, never `procs` or `locks` together with `db` (either order), and none of these three
+//! `std` mutexes is ever held across an await. Only [`Manager::try_exit_lock`] holds `procs` and `locks` at once. A
+//! sandbox lock tried while a `std` mutex is held (there and in [`Manager::lock_busy`]) is only ever *tried*, so it
+//! can close no cycle. A `Proc` is inserted, replaced and removed only by the holder of its sandbox's lock. A
+//! `locks` entry is removed only once its sandbox's row *is* `destroyed` (or gone) and its `Proc` too: a destroy whose
+//! row update failed keeps the entry, as whoever waited for that lock may still boot the row. Whoever takes the lock of
+//! a sandbox destroyed meanwhile takes the entry out again ([`Manager::lock_sandbox`]).
 
 use crate::admission::{self, DiskStat, Probe};
+use crate::auth::{self, Principal, Selector};
 use crate::backend::{boot_args, Backend, VmSpec};
 use crate::balloon::{BalloonCtl, Candidate};
 use crate::config::{Config, GIB};
-use crate::db::{now, Db, Row, ACTIVE as ACTIVE_STATES, INBOUND_MODES};
+use crate::db::{now, Db, ListFilter, Row, TokenUses, ACTIVE as ACTIVE_STATES, INBOUND_MODES};
 use crate::endpoint::{Endpoints, EpErr, Opened};
+use crate::metrics::{Lookup, Metrics, Mode, Outcome, ResumeResult, Source, Trigger};
 use crate::net::{self, Runner};
 use crate::storage;
 use crate::trash::TrashQueue;
 use crate::vsock;
-use sbx_snapstore::{NamePin, SaveOpts, SnapError, Store};
+use futures_util::StreamExt;
+use sbx_snapstore::{NamePin, SaveOpts, ScrubTargets, SnapError, Store};
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -76,7 +94,7 @@ use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 /// first) before it counts as killed from outside a unit stop.
 pub const UNIT_STOP_GRACE: Duration = Duration::from_millis(1500);
 /// The error of a sandbox whose VMM was SIGTERMed by someone other than systemd stopping the unit.
-const SIGTERM_OUTSIDE_UNIT_STOP: &str = "VM exited: SIGTERM outside a unit stop";
+pub(crate) const SIGTERM_OUTSIDE_UNIT_STOP: &str = "VM exited: SIGTERM outside a unit stop";
 /// OSS Phase 2 (Step 4 round 2 M2): the error of a persistent sandbox whose VMM exited before its first boot finished
 /// (the live twin of [`crate::reconcile::FIRST_BOOT_UNFINISHED`]).
 pub const FIRST_BOOT_EXITED: &str = "VM exited before its first boot finished";
@@ -94,6 +112,11 @@ pub const EVICT_DEADLINE: Duration = Duration::from_millis(350);
 pub const PROACTIVE_EVICT_MAX_PER_TICK: usize = 32;
 /// Phase 5g (Review 1 P2-2): no proactive eviction starts once the pass has spent this long (the next tick goes on).
 pub const PROACTIVE_EVICT_DEADLINE: Duration = Duration::from_secs(2);
+
+/// At most this many sandboxes of one bulk kill are destroyed at a time.
+pub const BULK_KILL_CONCURRENCY: usize = 16;
+/// How long a bulk kill waits for one sandbox's lock before it reports that sandbox as failed and goes on.
+pub const BULK_KILL_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A tier-2 eviction plan ([`Manager::eviction_plan`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -239,6 +262,8 @@ fn coded(status: u16, code: &'static str, m: impl Into<String>) -> Fail {
 pub const ERR_INVALID_INPUT: &str = "invalid_input";
 /// OSS Phase 2 `404`: no non-destroyed sandbox has that name.
 pub const ERR_NOT_FOUND: &str = "not_found";
+/// `403`: the token is good, but not for this.
+pub const ERR_FORBIDDEN: &str = "forbidden";
 /// OSS Phase 2 `409`: another non-destroyed sandbox already has that name.
 pub const ERR_NAME_CONFLICT: &str = "name_conflict";
 /// OSS Phase 2 `409`: `DELETE` of a persistent sandbox without `?force=true`.
@@ -277,7 +302,7 @@ pub enum Resumed {
 }
 
 /// Credential stores and shell/REPL histories a warm base may carry, removed inside an `isolated` sandbox before it
-/// runs, under `/root` and every `/home/*` (paths relative to a home; `rm -rf` never follows a link it removes).
+/// runs, under `/root`, every `/home/*` and every home of an OCI base (paths relative to a home; `rm -rf` never follows a link it removes).
 pub const ISOLATE_HOME_PATHS: &[&str] = &[
     ".aws",
     ".docker/config.json",
@@ -294,7 +319,15 @@ pub const ISOLATE_HOME_PATHS: &[&str] = &[
     ".gnupg",
     ".pypirc",
     ".gem/credentials",
+    // RubyGems' place for it where the one above is not there.
+    ".local/share/gem/credentials",
     ".config/containers/auth.json",
+    ".config/git/credentials",
+    ".config/op",
+    ".bundle/config",
+    ".composer/auth.json",
+    // Composer's place where it follows the XDG directories.
+    ".config/composer/auth.json",
     ".terraform.d/credentials.tfrc.json",
     ".m2/settings.xml",
     ".yarnrc.yml",
@@ -315,12 +348,17 @@ pub const ISOLATE_HOME_PATHS: &[&str] = &[
     ".gemini",
 ];
 
-/// The isolation pass, run in the guest as `sh -c ISOLATE_SCRIPT sh <root> <extra> <preserve> <paths...>` (built by
-/// [`isolate_argv`]; `<root>` is `/` in a VM). `<extra>` and `<preserve>` are the create's `isolate_scrub_extra` and
-/// `isolate_preserve`, each one argv string of newline-terminated home-relative paths: data only, split with parameter
+/// The isolation pass, run in the guest as `sh -c ISOLATE_SCRIPT sh <root> <extra> <preserve> <homes> <old homes> <creds>
+/// <paths...>` (built by [`isolate_argv`]; `<root>` is `/` in a VM). `<extra>` and `<preserve>` are the create's
+/// `isolate_scrub_extra` and `isolate_preserve`, each one argv string of newline-terminated home-relative paths: data only, split with parameter
 /// expansion (never `eval`, never an unquoted expansion, so no word splitting or globbing of them), and every entry is
 /// checked against the API's charset again before anything is removed (an entry that fails exits 1: fail closed).
-/// 1. every [`ISOLATE_HOME_PATHS`] entry under `<root>/root` and `<root>/home/*` (not a symlinked home) is removed;
+/// 1. every [`ISOLATE_HOME_PATHS`] entry under `<root>/root` and `<root>/home/*` (not a symlinked home) is removed, and
+///    under every directory of `<homes>` and `<old homes>`: where commands on a base built from an OCI image have their
+///    home, wherever that is, from the daemon's record of the base ([`crate::base_build::scrub_targets_of`]), and where
+///    they had it on bases the disk was on before; never from the disk being scrubbed. A symlink on the way to one of
+///    those is followed (that is where `$HOME` leads). Only the entries go, never a home: `/` is one like any other, except that an `<extra>` entry there must start with a dot (anything
+///    else could be the system itself, and fails the pass);
 /// 2. in each such home, every `<extra>` entry `x` is scrubbed without ever following a link:
 ///    * each dir between the home and `x` must be a real directory: a symlink there is removed itself (what `x` named
 ///      through it is then gone from the home; its target is left alone), a non-directory means nothing is below it;
@@ -331,10 +369,15 @@ pub const ISOLATE_HOME_PATHS: &[&str] = &[
 ///      a preserved path) not on a preserved path is removed, a preserved path's final dir is kept whole only when it
 ///      is a real directory, and a symlink or non-directory along the way is removed, never entered. A dir left with nothing preserved below it goes too, `x` included. E.g. `[".tool"]` + `[".tool/bin"]`
 ///      keeps exactly a real `~/.tool/bin` and its contents and removes everything else in `~/.tool`;
-/// 3. `/etc/environment` (the agent injects it into every exec) goes back to the base image's own copy: read from
-///    `<root>/mnt/lower`, which in a VM is the EROFS base `/dev/vda` mounted read-only there for the moment (the
-///    boot-time lower bind is gone after `pivot_root`); no copy there means no file;
-/// 4. in a VM only (`<root>` is `/`): `sync && fstrim /mnt/rw && sync`, so the freed blocks are discarded down to the
+/// 3. every path of `<creds>` is removed: the sign-ins a variable of such a base (or an earlier one) puts outside a home
+///    (`CARGO_HOME=/usr/local/cargo`, [`sbx_proto::cred_env`]). Each is one exact file or directory; a path that is not
+///    plain, or that turns out to be `/` or a directory of the system (the lists of [`sbx_proto::cred_env`]), fails the
+///    pass;
+/// 4. `/etc/environment` (the agent injects it into every exec) goes back to the base image's own copy: read from
+///    `<root>/mnt/lower`, which in a VM is the EROFS base `/dev/vda` mounted read-only there for the moment, over
+///    whatever the sandbox has there (the boot-time lower bind is gone after `pivot_root`); no copy there means no file.
+///    When that base says it was built from an image but `<homes>` is empty, the pass fails;
+/// 5. in a VM only (`<root>` is `/`): `sync && fstrim /mnt/rw && sync`, so the freed blocks are discarded down to the
 ///    host's sparse `upper.ext4` and the raw `/dev/vdb` holds none of the removed bytes. Trim only (#80 Minor #1):
 ///    none of the Phase 3 snapshot hygiene (`/tmp`, `/var/tmp`, logs, docker prunes) runs, so the warm base's other
 ///    state is the isolated sandbox's as it was. A failed trim fails the pass (and with it the boot).
@@ -344,7 +387,10 @@ nl='
 r=${1%/}
 x=$2$nl
 k=$3$nl
-shift 3
+o=$4
+w=$5
+c=$6
+shift 6
 ok() {
   case $1 in ''|/*|*/|*//*|*[!A-Za-z0-9._/-]*) return 1 ;; esac
   case /$1/ in */./*|*/../*) return 1 ;; esac
@@ -399,8 +445,9 @@ while [ -n "$l" ]; do
   l=${l#*"$nl"}
   [ -z "$e" ] || ok "$e" || exit 1
 done
-for h in "$r/root" "$r"/home/*; do
-  [ -d "$h" ] && [ ! -L "$h" ] || continue
+clean() {
+  h=$1
+  shift
   for p in "$@"; do rm -rf -- "$h/$p" || exit 1; done
   l=$x
   while [ -n "$l" ]; do
@@ -408,15 +455,57 @@ for h in "$r/root" "$r"/home/*; do
     l=${l#*"$nl"}
     [ -z "$e" ] || scrub "$h" "$e" "$k" || exit 1
   done
+}
+for d in "$r/root" "$r"/home/*; do
+  [ -d "$d" ] && [ ! -L "$d" ] || continue
+  clean "$d" "$@"
+done
+q=$o$w
+while [ -n "$q" ]; do
+  d=${q%%"$nl"*}
+  q=${q#*"$nl"}
+  case $d in /*) ;; *) exit 1 ;; esac
+  d=$r${d%/}
+  [ -d "$d/" ] || continue
+  if [ "$d/" -ef "$r/" ]; then
+    l=$x
+    while [ -n "$l" ]; do
+      e=${l%%"$nl"*}
+      l=${l#*"$nl"}
+      case $e in ''|.*) ;; *) echo "a home is /: $e there may be the system's" >&2; exit 1 ;; esac
+    done
+  fi
+  clean "$d" "$@"
+done
+no_system() { [ ! "$1" -ef "$r$2" ] || { echo "$2 is no sign-in" >&2; exit 1; }; }
+while [ -n "$c" ]; do
+  p=${c%%"$nl"*}
+  c=${c#*"$nl"}
+  case $p/ in *//*|*/./*|*/../*) exit 1 ;; /?*) ;; *) exit 1 ;; esac
+  p=$r$p
+  if [ -d "$p" ] && [ ! -L "$p" ]; then
+    for d in '' /usr /usr/local; do
+      for n in '' bin boot dev etc home lib lib32 lib64 libexec local media mnt opt proc root run sbin share srv sys tmp usr \
+        var workspace; do
+        no_system "$p" "$d/$n"
+      done
+    done
+    for n in lib run cache log tmp; do no_system "$p" "/var/$n"; done
+  fi
+  rm -rf -- "$p" || exit 1
 done
 l=$r/mnt/lower m=
-if [ -z "$r" ] && [ ! -e "$l/etc" ] && [ -b /dev/vda ]; then
+if [ -z "$r" ]; then
   mkdir -p "$l" && mount -n -t erofs -o ro /dev/vda "$l" && m=1 || exit 1
 fi
 if [ -f "$l/etc/environment" ] && [ ! -L "$l/etc/environment" ]; then
   rm -f -- "$r/etc/environment" && cat -- "$l/etc/environment" >"$r/etc/environment"; rc=$?
 else
   rm -f -- "$r/etc/environment"; rc=$?
+fi
+if [ -z "$o" ] && { [ -e "$l/etc/home-sandbox/oci-runtime.json" ] || [ -L "$l/etc" ]; }; then
+  echo "the base was built from an OCI image and its homes are not on record" >&2
+  rc=1
 fi
 [ -z "$m" ] || umount -n "$l" || rc=1
 if [ "$rc" = 0 ] && [ -z "$r" ]; then
@@ -426,9 +515,17 @@ exit "$rc"
 "#;
 
 /// The argv of the isolation pass: [`ISOLATE_SCRIPT`] run by `/bin/sh` on `root` (`/` in a VM), with the create's
-/// `isolate_scrub_extra` and `isolate_preserve` each joined into one argv string of newline-terminated entries (data
-/// for the script, never spliced into its code), then every [`ISOLATE_HOME_PATHS`] entry.
-pub fn isolate_argv(root: &str, extra: &[String], preserve: &[String]) -> Vec<String> {
+/// `isolate_scrub_extra` and `isolate_preserve`, the homes of the `base` ([`crate::base_build::scrub_targets_of`]), those
+/// the disk `carried` from earlier bases, and the sign-ins of both outside a home, each joined into one argv string of
+/// newline-terminated entries (data for the script, never spliced into its code), then every [`ISOLATE_HOME_PATHS`]
+/// entry. The base's own homes stay apart: that there are none is something the script checks.
+pub fn isolate_argv(
+    root: &str,
+    extra: &[String],
+    preserve: &[String],
+    base: &ScrubTargets,
+    carried: &ScrubTargets,
+) -> Vec<String> {
     let join = |l: &[String]| l.iter().map(|e| format!("{e}\n")).collect::<String>();
     let mut argv: Vec<String> = ["/bin/sh", "-c", ISOLATE_SCRIPT, "sh", root]
         .iter()
@@ -436,6 +533,9 @@ pub fn isolate_argv(root: &str, extra: &[String], preserve: &[String]) -> Vec<St
         .collect();
     argv.push(join(extra));
     argv.push(join(preserve));
+    argv.push(join(&base.homes));
+    argv.push(join(&carried.homes));
+    argv.push(join(&base.cred_paths) + &join(&carried.cred_paths));
     argv.extend(ISOLATE_HOME_PATHS.iter().map(|p| p.to_string()));
     argv
 }
@@ -468,6 +568,8 @@ impl Drop for RemoveOnDrop {
 
 #[derive(Clone, Debug, Default)]
 pub struct SaveReq {
+    /// The caller's label selector, as [`PatchReq::selector`]: checked under the sandbox's lock, before the capture.
+    pub selector: Option<Selector>,
     pub name: String,
     pub sandbox_id: String,
     pub replace: bool,
@@ -531,7 +633,8 @@ pub struct CreateReq {
     pub isolate_preserve: Vec<String>,
     /// OSS Phase 2: a unique human name ([`storage::valid_sandbox_name`]), usable wherever an id is.
     pub name: Option<String>,
-    /// OSS Phase 2: free-form labels ([`storage::valid_labels`]).
+    /// OSS Phase 2: free-form labels ([`storage::valid_labels`]; the API refuses a client's reserved ones,
+    /// [`storage::unreserved_labels`]).
     pub labels: BTreeMap<String, String>,
     /// OSS Phase 2: a persistent sandbox (journaled upper, pinned base, never reaped or evicted; see the module docs).
     pub persistent: bool,
@@ -545,6 +648,9 @@ pub struct PatchReq {
     pub name: Option<Option<String>>,
     pub labels: Option<BTreeMap<String, String>>,
     pub ttl_s: Option<Option<u64>>,
+    /// The caller's label selector: the sandbox must match it (else `404`, as if it were not there) and still match it
+    /// after the change (else `403 forbidden`). Checked under the sandbox's lock, against the labels being replaced.
+    pub selector: Option<Selector>,
 }
 
 /// OSS Phase 2: what [`Manager::graceful_shutdown_persistent`] did.
@@ -556,12 +662,148 @@ pub struct ShutdownReport {
     pub left: Vec<String>,
 }
 
+/// `POST /v1/sandboxes/bulk-kill`, validated.
+#[derive(Clone, Debug, Default)]
+pub struct BulkKillReq {
+    /// Every one of these labels (at least one).
+    pub labels: Selector,
+    /// In one of these states; empty: in any.
+    pub states: Vec<String>,
+    pub dry_run: bool,
+    /// Persistent sandboxes too.
+    pub force: bool,
+}
+
+/// A sandbox a bulk kill matched and left alone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BulkKillSkipped {
+    pub id: String,
+    pub name: Option<String>,
+    pub persistent: bool,
+    pub state: String,
+    pub reason: &'static str,
+}
+
+/// A sandbox a bulk kill could not destroy, with the [`Fail`] code and message to act on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BulkKillFailed {
+    pub id: String,
+    pub code: &'static str,
+    pub message: &'static str,
+}
+
+/// The answer to a bulk kill. Every matched sandbox is in exactly one list, each sorted by id.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct BulkKillReport {
+    pub dry_run: bool,
+    pub matched: usize,
+    pub killed_count: usize,
+    pub would_kill_count: usize,
+    pub skipped_count: usize,
+    pub failed_count: usize,
+    pub killed: Vec<String>,
+    pub would_kill: Vec<String>,
+    pub skipped: Vec<BulkKillSkipped>,
+    pub failed: Vec<BulkKillFailed>,
+}
+
+/// What became of one sandbox of a bulk kill.
+enum BulkKillOne {
+    Killed(String),
+    WouldKill(String),
+    Skipped(BulkKillSkipped),
+    Failed(BulkKillFailed),
+}
+
+impl BulkKillOne {
+    fn skipped(row: &Row, reason: &'static str) -> BulkKillOne {
+        BulkKillOne::Skipped(BulkKillSkipped {
+            id: row.id.clone(),
+            name: row.name.clone(),
+            persistent: row.persistent,
+            state: row.state.clone(),
+            reason,
+        })
+    }
+
+    fn failed(id: String, code: &'static str, message: &'static str) -> BulkKillOne {
+        BulkKillOne::Failed(BulkKillFailed { id, code, message })
+    }
+}
+
+impl BulkKillReport {
+    fn new(dry_run: bool, all: Vec<BulkKillOne>) -> BulkKillReport {
+        let mut r = BulkKillReport {
+            dry_run,
+            matched: all.len(),
+            ..BulkKillReport::default()
+        };
+        for one in all {
+            match one {
+                BulkKillOne::Killed(id) => r.killed.push(id),
+                BulkKillOne::WouldKill(id) => r.would_kill.push(id),
+                BulkKillOne::Skipped(s) => r.skipped.push(s),
+                BulkKillOne::Failed(f) => r.failed.push(f),
+            }
+        }
+        r.killed.sort_unstable();
+        r.would_kill.sort_unstable();
+        r.skipped.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        r.failed.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        r.killed_count = r.killed.len();
+        r.would_kill_count = r.would_kill.len();
+        r.skipped_count = r.skipped.len();
+        r.failed_count = r.failed.len();
+        r
+    }
+}
+
 struct Proc {
     exited: watch::Receiver<bool>,
     /// Which VMM of this sandbox it is (Phase 4: a resumed sandbox boots a new one under the same id).
     gen: u64,
     /// The signal that killed it (0: none), set before `exited` turns true.
     exit_signal: Arc<std::sync::atomic::AtomicI32>,
+    /// Nothing is ever sent: it is dropped with this entry, which wakes an exit monitor waiting for the sandbox lock
+    /// ([`Manager::on_exit`]) as soon as a teardown took the entry out of `procs`.
+    removed: watch::Sender<()>,
+}
+
+impl Proc {
+    fn died_of_sigterm(&self) -> bool {
+        self.exit_signal.load(Ordering::SeqCst) == libc::SIGTERM
+    }
+}
+
+/// What an exit monitor finds when it tries its sandbox's lock ([`Manager::try_exit_lock`]).
+enum ExitLock {
+    /// Its VMM is still the sandbox's current one, and nobody can change that while this guard lives.
+    Held(tokio::sync::OwnedMutexGuard<()>),
+    /// Its VMM is still the current one, but another operation holds the sandbox lock.
+    Busy,
+    /// A teardown already dealt with its VMM: nothing left to do.
+    Gone,
+}
+
+/// How often an exit monitor tries a busy sandbox lock again: doubling between these two.
+const EXIT_LOCK_BACKOFF_MIN: Duration = Duration::from_millis(1);
+const EXIT_LOCK_BACKOFF_MAX: Duration = Duration::from_millis(25);
+
+/// Tests: where the exit monitors are, and a way to hold them there.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct ExitProbe {
+    /// Calls that found their VMM current.
+    pub current: AtomicU64,
+    /// Each of those holds this (read) for a moment before it first tries the sandbox lock.
+    pub gate: tokio::sync::RwLock<()>,
+    /// Tries that found the sandbox lock busy.
+    pub busy: AtomicU64,
+    /// Sandbox locks acquired, each then held for `hold_ms` before anything else.
+    pub acquired: AtomicU64,
+    pub hold_ms: AtomicU64,
+    /// Exit monitors (spawned by a boot) that are over.
+    pub finished: AtomicU64,
 }
 
 /// What an upper is checked for ([`Manager::check_upper`]): a resume is also refused while the daemon is paused.
@@ -577,6 +819,8 @@ static PROC_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 pub struct Manager {
     pub cfg: Config,
     db: Mutex<Db>,
+    /// Records when scoped tokens were last used, without `db`.
+    pub(crate) token_uses: TokenUses,
     pub probe: Arc<dyn Probe>,
     pub runner: Arc<dyn Runner>,
     backend: Arc<dyn Backend>,
@@ -588,6 +832,9 @@ pub struct Manager {
     pool_ok: AtomicBool,
     /// At most `max_concurrent_syncs` spools at once.
     pub syncs: Arc<Semaphore>,
+    /// File writes whose bytes may be in memory at once (each at most 16 MiB), and reads of file contents.
+    pub(crate) uploads: crate::guest::Turns,
+    pub(crate) reads: crate::guest::Turns,
     /// The cold snapshot store (warm bases).
     pub store: Arc<Store>,
     /// At most `max_concurrent_snapshots` saves at once.
@@ -629,6 +876,8 @@ pub struct Manager {
     /// Tests: a resume holds this (read) for a moment between its base hash and its final admission.
     #[cfg(test)]
     pub(crate) resume_gate: tokio::sync::RwLock<()>,
+    #[cfg(test)]
+    pub(crate) exit_probe: ExitProbe,
     /// Tests: bytes an upper reports as allocated, instead of its `st_blocks` (a GiB-sized allocation without writing
     /// GiBs).
     #[cfg(test)]
@@ -646,6 +895,10 @@ pub struct Manager {
     /// pin and honoured by the store's GC, so the lock need not be held across the operation's I/O. See
     /// [`crate::bases::PendingPin`].
     pub(crate) pending_base_pins: Arc<Mutex<HashMap<String, usize>>>,
+    /// At most `max_concurrent_base_builds` builder VMs at once ([`crate::base_build`]).
+    pub(crate) base_builds: Arc<Semaphore>,
+    /// What the daemon counts for `GET /metrics`.
+    pub metrics: Arc<Metrics>,
 }
 
 fn internal(e: String) -> Fail {
@@ -665,11 +918,13 @@ impl Manager {
         let cfg_syncs = cfg.max_concurrent_syncs as usize;
         let snaps = cfg.max_concurrent_snapshots as usize;
         let fscks = cfg.max_concurrent_fsck as usize;
+        let builds = cfg.max_concurrent_base_builds as usize;
         let endpoints = Endpoints::new(&cfg);
         let balloon = BalloonCtl::new(&cfg);
         let trash = TrashQueue::new(storage::trash_dir(&cfg));
         Arc::new(Manager {
             cfg,
+            token_uses: TokenUses::new(db.path()),
             db: Mutex::new(db),
             probe,
             runner,
@@ -679,6 +934,8 @@ impl Manager {
             procs: Mutex::new(HashMap::new()),
             pool_ok: AtomicBool::new(true),
             syncs: Arc::new(Semaphore::new(cfg_syncs)),
+            uploads: crate::files::uploads(),
+            reads: crate::files::reads(),
             store,
             snap_saves: Arc::new(Semaphore::new(snaps)),
             base_sums: Mutex::new(HashMap::new()),
@@ -700,12 +957,16 @@ impl Manager {
             #[cfg(test)]
             resume_gate: tokio::sync::RwLock::new(()),
             #[cfg(test)]
+            exit_probe: ExitProbe::default(),
+            #[cfg(test)]
             fake_allocated: Mutex::new(HashMap::new()),
             #[cfg(test)]
             fake_unmeasured: Mutex::new(HashSet::new()),
             isolate_lists: Mutex::new(HashMap::new()),
             base_lock: Arc::new(tokio::sync::Mutex::new(())),
             pending_base_pins: Arc::new(Mutex::new(HashMap::new())),
+            base_builds: Arc::new(Semaphore::new(builds)),
+            metrics: Arc::default(),
         })
     }
 
@@ -780,6 +1041,16 @@ impl Manager {
         Ok((key, sum))
     }
 
+    /// The SHA-256 of a store image just written, so nothing hashes it again.
+    pub(crate) fn remember_base_sum(&self, path: &Path, sum: &str) {
+        if let Ok(m) = std::fs::metadata(path) {
+            self.base_sums
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(path.to_path_buf(), (sum_key(&m), sum.to_string()));
+        }
+    }
+
     pub fn pool_ok(&self) -> bool {
         self.pool_ok.load(Ordering::SeqCst)
     }
@@ -821,16 +1092,15 @@ impl Manager {
         self.shutting_down.load(Ordering::SeqCst)
     }
 
-    /// The VMM of `id` (generation `gen`, or whichever is current) died of SIGTERM. The daemon and the OOM killer
-    /// only ever SIGKILL; a SIGTERM is almost always systemd stopping the unit, which signals the daemon (the main
-    /// PID) first, so [`Self::unit_is_stopping`] waits a moment for the daemon's own SIGTERM to be handled.
-    fn died_of_sigterm(&self, id: &str, gen: Option<u64>) -> bool {
+    /// The current VMM of `id` died of SIGTERM. The daemon and the OOM killer only ever SIGKILL; a SIGTERM is almost
+    /// always systemd stopping the unit, which signals the daemon (the main PID) first, so [`Self::unit_is_stopping`]
+    /// waits a moment for the daemon's own SIGTERM to be handled.
+    fn died_of_sigterm(&self, id: &str) -> bool {
         self.procs
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(id)
-            .filter(|p| !matches!(gen, Some(g) if g != p.gen))
-            .is_some_and(|p| p.exit_signal.load(Ordering::SeqCst) == libc::SIGTERM)
+            .is_some_and(Proc::died_of_sigterm)
     }
 
     /// #271 m-A: is the unit stopping? True at once when the daemon is shutting down; otherwise waits up to
@@ -863,7 +1133,7 @@ impl Manager {
         Ok(())
     }
 
-    fn refuse_if_shutting_down(&self) -> Result<(), Fail> {
+    pub(crate) fn refuse_if_shutting_down(&self) -> Result<(), Fail> {
         if self.shutting_down() {
             return Err(Fail::Capacity("home-sandboxd is shutting down".into()));
         }
@@ -872,7 +1142,7 @@ impl Manager {
 
     /// No boot once the operator paused the daemon or it is going down. A resume asks again after everything that takes
     /// time: a pause followed by a restart must not find a VM it booted meanwhile (the reconcile would destroy it).
-    fn refuse_boots(&self) -> Result<(), Fail> {
+    pub(crate) fn refuse_boots(&self) -> Result<(), Fail> {
         self.refuse_if_shutting_down()?;
         self.refuse_if_paused()
     }
@@ -895,6 +1165,8 @@ impl Manager {
             .is_some_and(|l| l.try_lock().is_err())
     }
 
+    /// `id`'s sandbox lock, its `locks` entry made if there is none. Its caller must not leave that entry behind for a
+    /// destroyed sandbox (nobody would ever remove it): [`Self::lock_sandbox`] sees to that.
     pub(crate) fn lock_for(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
         self.locks
             .lock()
@@ -902,6 +1174,30 @@ impl Manager {
             .entry(id.to_string())
             .or_default()
             .clone()
+    }
+
+    /// Wait for `id`'s sandbox lock. When the sandbox was destroyed by then (a `DELETE` that finished before a create's
+    /// boot task, or any request that had already looked the row up, first asked for the lock), the `locks` entry this
+    /// made anew goes again: ids are never reused, so nobody needs it. The caller still reads the row itself.
+    pub(crate) async fn lock_sandbox(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let guard = self.lock_for(id).lock_owned().await;
+        // Bind first: the DB guard must be gone before `locks` is taken.
+        let row = self.db().get(id);
+        // An unreadable row may be a live one: its entry stays.
+        let gone = match row {
+            Ok(Some(r)) => r.state == "destroyed",
+            Ok(None) => true,
+            Err(_) => false,
+        };
+        if gone {
+            self.forget_lock(id);
+        }
+        guard
+    }
+
+    /// Drop the `locks` entry of `id`, whose row is `destroyed` or gone (never of any other: see the lock order above).
+    fn forget_lock(&self, id: &str) {
+        self.locks.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
     }
 
     fn check_id(id: &str) -> Result<(), Fail> {
@@ -916,7 +1212,24 @@ impl Manager {
         Self::check_id(id)?;
         match self.db().get(id).map_err(internal)? {
             Some(r) if r.state != "destroyed" => Ok(r),
-            _ => Err(Fail::NotFound(format!("no sandbox {id}"))),
+            _ => Err(Self::no_sandbox(id)),
+        }
+    }
+
+    /// `404 not_found` for a sandbox `r` (an id or a name) that is not there, or not there for this caller: the two
+    /// must read the same.
+    pub(crate) fn no_sandbox(r: &str) -> Fail {
+        let named = if storage::valid_id(r) { "" } else { "named " };
+        Fail::NotFound(format!("no sandbox {named}{r}"))
+    }
+
+    /// [`Self::no_sandbox`] when `row` is outside `sel`, the caller's label selector. Whoever waits for a sandbox's
+    /// lock asks this of the row it reads once it holds it: labels change only under that lock, so an operation queued
+    /// behind a relabel never acts on a sandbox its caller no longer sees.
+    pub(crate) fn within(sel: Option<&Selector>, row: &Row) -> Result<(), Fail> {
+        match sel {
+            Some(sel) if !crate::auth::labels_match(sel, &row.labels) => Err(Self::no_sandbox(&row.id)),
+            _ => Ok(()),
         }
     }
 
@@ -1153,7 +1466,21 @@ impl Manager {
     /// running sandboxes): then it is `503` at once. A sandbox whose lock is held (resume, stop, save capture, destroy
     /// in flight) is skipped. Each eviction is a rename plus one SQL statement; the upper is unlinked in the
     /// background. Nothing in `create` awaits ([`Self::admit_evicting`]).
-    pub async fn create(self: &Arc<Self>, mut req: CreateReq) -> Result<Row, Fail> {
+    pub async fn create(self: &Arc<Self>, req: CreateReq) -> Result<Row, Fail> {
+        let t0 = Instant::now();
+        let r = self.create_uncounted(req).await;
+        let outcome = r.as_ref().map_or_else(Outcome::of, |_| Outcome::Admitted);
+        self.metrics.admission(Mode::Create, outcome, t0.elapsed());
+        if let Ok(row) = &r {
+            let warm = row.base.is_some();
+            self.metrics
+                .created(if warm { Source::WarmBase } else { Source::Base });
+        }
+        r
+    }
+
+    /// [`Self::create`], but for its metrics.
+    async fn create_uncounted(self: &Arc<Self>, mut req: CreateReq) -> Result<Row, Fail> {
         self.refuse_if_paused()?;
         if let Some(t) = req.ttl_s {
             if !(60..=86_400).contains(&t) {
@@ -1218,7 +1545,12 @@ impl Manager {
         let mut warm_base: Option<String> = None;
         let mut warm_pin: Option<NamePin> = None;
         if req.warm_only || storage::base_path(&self.cfg, &req.image).is_none() {
-            let wb = self.store.get(&req.image).map_err(snap_fail)?.ok_or_else(|| {
+            let found = self.store.get(&req.image).map_err(snap_fail)?;
+            self.metrics.warm_base_lookup(match found {
+                Some(_) => Lookup::Hit,
+                None => Lookup::Miss,
+            });
+            let wb = found.ok_or_else(|| {
                 let what = if req.warm_only { "warm base" } else { "image" };
                 coded(400, "unknown_image", format!("unknown {what} {}", req.image))
             })?;
@@ -1227,6 +1559,20 @@ impl Manager {
                     "warm base {} needs base image {}, which is not installed",
                     wb.name, wb.base_image
                 )));
+            }
+            if req.isolated {
+                // Told now; the boot decides: it knows the hash of the base it runs on, this file may be another by now.
+                let refused =
+                    |e: String| Fail::Conflict(format!("warm base {} cannot be isolated: {e}", wb.name));
+                let (store, name) = (self.store.clone(), wb.name.clone());
+                let m = tokio::task::spawn_blocking(move || store.read_manifest(&name))
+                    .await
+                    .map_err(|e| Fail::Internal(e.to_string()))?
+                    .map_err(snap_fail)?;
+                crate::base_build::carried_is_current(&self.cfg, &m.scrub_targets).map_err(refused)?;
+                let file = self.base_file_of(&wb.base_sha256, &wb.base_image).await?;
+                crate::base_build::scrub_targets_of(&self.cfg, &wb.base_sha256, file.as_deref())
+                    .map_err(refused)?;
             }
             let gib = wb.logical_bytes / GIB;
             if gib * GIB != wb.logical_bytes || gib > u64::from(u32::MAX) {
@@ -1246,6 +1592,8 @@ impl Manager {
             }
             warm_pin = Some(self.store.pin_name(&wb.name));
             warm_base = Some(wb.base_image);
+        } else {
+            self.metrics.warm_base_lookup(Lookup::Miss);
         }
         // P2-11: what the create left out takes this daemon's defaults (`SBX_DEFAULT_*`, what `--autosize` sized).
         let res = admission::resources_for(&self.cfg, req.vcpu, req.mem_mib, req.disk_gib)
@@ -1363,6 +1711,8 @@ impl Manager {
                 needs_fsck: false,
                 name: req.name.clone(),
                 labels: req.labels.clone(),
+                // A warm base's come with its disk, at the first boot.
+                scrub_targets: String::new(),
             };
             match db.insert(&row) {
                 Ok(()) => return Ok(row),
@@ -1434,7 +1784,7 @@ impl Manager {
     /// statement (a later `resume` is `409 snapshot_expired`). The upper is unlinked by the serialized background worker
     /// (Phase 5g, [`crate::trash`]); whatever a crash leaves in `.trash` goes at the next startup reconcile. `why` is
     /// logged (the reactive admission or the proactive watchdog pass, and its shortfall).
-    fn evict_stopped(&self, id: &str, why: &str) -> Result<bool, Fail> {
+    pub(crate) fn evict_stopped(&self, id: &str, why: &str) -> Result<bool, Fail> {
         let t0 = Instant::now();
         #[cfg(test)]
         self.evict_attempts.fetch_add(1, Ordering::SeqCst);
@@ -1449,7 +1799,7 @@ impl Manager {
             Some(row) if row.state == "stopped" && !row.persistent => row,
             Some(row) if row.state != "destroyed" => return Ok(false),
             _ => {
-                self.locks.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
+                self.forget_lock(id);
                 return Ok(false);
             }
         };
@@ -1470,7 +1820,7 @@ impl Manager {
         // Phase 5g: the trash sweep leaves `.trash/<id>` alone until the row update below has settled its fate.
         let staging = self.trash.staging(id);
         let staged = storage::stage_vm_dir_for_removal(&self.cfg, id).map_err(internal)?;
-        let flipped = self.db().expire_and_destroy(id);
+        let flipped = self.db().expire_and_destroy(id, None);
         if !matches!(flipped, Ok(true)) {
             // #255 m1: the row is still `stopped`: put its upper back (best effort) so it stays resumable.
             if let Some(path) = &staged {
@@ -1488,8 +1838,9 @@ impl Manager {
             });
         }
         drop(staging);
+        self.metrics.destroyed(Trigger::Eviction);
         self.forget_fsck_timeout(id);
-        self.locks.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
+        self.forget_lock(id);
         eprintln!(
             "home-sandboxd: {id}: evicted ({why}) in {} ms",
             t0.elapsed().as_millis()
@@ -1637,6 +1988,16 @@ impl Manager {
         self.lock_for(id).lock_owned().await
     }
 
+    /// Tests: which VMM of sandbox `id` is the current one.
+    #[cfg(test)]
+    pub(crate) fn proc_gen(&self, id: &str) -> Option<u64> {
+        self.procs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(id)
+            .map(|p| p.gen)
+    }
+
     /// Tests: run sandbox `id`'s boot in the foreground (a `starting` row that already holds its leases), as
     /// `create` / `resume` spawn it.
     #[cfg(test)]
@@ -1659,13 +2020,24 @@ impl Manager {
             .unwrap_or_else(|p| p.into_inner())
             .remove(&id)
             .unwrap_or_default();
-        let lock = self.lock_for(&id);
-        let _g = lock.lock().await;
+        let _g = self.lock_sandbox(&id).await;
         let row = match self.db().get(&id) {
             Ok(Some(r)) if r.state == "starting" => r,
             _ => return,
         };
+        let t0 = Instant::now();
         let r = self.boot_inner(&row, resume, &isolate).await;
+        let mode = if resume { Mode::Resume } else { Mode::Create };
+        match &r {
+            Ok(()) => self.metrics.booted(mode, t0.elapsed()),
+            Err(_) => self.metrics.boot_failed(),
+        }
+        if resume {
+            self.metrics.resumed(match &r {
+                Ok(()) => ResumeResult::Ok,
+                Err(_) => ResumeResult::Error,
+            });
+        }
         if let Err(e) = r {
             eprintln!("home-sandboxd: {id}: boot failed: {e}");
             // M5: keep the row as `failed` with its error (GET shows it); no leases. A fresh sandbox's files go; a
@@ -1674,12 +2046,11 @@ impl Manager {
             // OSS Phase 2: a resumed persistent sandbox is never `failed` (terminal, reaped): it goes back to
             // `stopped` with its upper and is checked before its next boot.
             if row.persistent && resume {
-                self.teardown_and_reap_ex(&row, "stopped", false, Some(true))
+                self.teardown_and_reap_ex(&row, "stopped", false, Some(true), Some(&e))
                     .await;
             } else {
-                self.teardown_and_reap(&row, "failed", !resume).await;
+                self.teardown_and_reap(&row, "failed", !resume, Some(&e)).await;
             }
-            let _ = self.db().set_error(&id, &e);
         }
     }
 
@@ -1733,6 +2104,15 @@ impl Manager {
         } else {
             self.db().set_base_sha256(&id, &base_sum)?;
         }
+        // Before anything of the warm base is restored: an isolated sandbox must know everything it has to scrub.
+        let targets = if row.isolated && row.base.is_some() && !resume {
+            crate::base_build::scrub_targets_of(&self.cfg, &base_sum, Some(&rootfs))
+                .map_err(|e| format!("isolated: {e}"))?
+        } else {
+            ScrubTargets::default()
+        };
+        // What the warm base's disk carries from bases it was on before.
+        let mut carried = ScrubTargets::default();
         let (uid, gid) = self.user.ids(cid);
         let (cfg, runner, gib) = (self.cfg.clone(), self.runner.clone(), row.disk_gib);
         let id2 = id.clone();
@@ -1754,8 +2134,9 @@ impl Manager {
                 base_sum.clone(),
             );
             let want_bytes = u64::from(gib) * GIB;
+            let isolated = row.isolated;
             let t0 = Instant::now();
-            let st = tokio::task::spawn_blocking(move || {
+            let (st, old) = tokio::task::spawn_blocking(move || {
                 let pm = store.pin_manifest(&name).map_err(|e| e.to_string())?;
                 let m = &pm.manifest;
                 if m.base_image != base || m.base_sha256 != sum {
@@ -1771,15 +2152,30 @@ impl Manager {
                         m.logical_bytes
                     ));
                 }
+                if !crate::base_build::valid_carried(&m.scrub_targets) {
+                    return Err(format!(
+                        "warm base {name}: what its disk carries from earlier bases is not valid"
+                    ));
+                }
+                if isolated {
+                    crate::base_build::carried_is_current(&cfg, &m.scrub_targets)
+                        .map_err(|e| format!("isolated: warm base {name}: {e}"))?;
+                }
                 let dir = storage::create_vm_dir(&cfg, &id2)?;
                 let st = store
                     .restore_manifest(&pm, &dir.join("upper.ext4"))
                     .map_err(|e| e.to_string())?;
                 storage::hand_over_upper(&cfg, &id2, uid, gid)?;
-                Ok::<_, String>(st)
+                Ok::<_, String>((st, m.scrub_targets.clone()))
             })
             .await
             .map_err(|e| e.to_string())??;
+            // On the row before the disk is anyone's: a save or a rebase of this sandbox passes it on.
+            let text = crate::base_build::carried_to_row(&old)?;
+            if !old.is_empty() && !self.db().set_scrub_targets(&id, &text)? {
+                return Err("state changed during boot".into());
+            }
+            carried = old;
             eprintln!(
                 "home-sandboxd: {id}: restored warm base {} ({} chunks, {} data bytes) in {} ms",
                 row.image,
@@ -1833,6 +2229,7 @@ impl Manager {
                 exited: launched.exited,
                 gen,
                 exit_signal: launched.exit_signal,
+                removed: watch::Sender::new(()),
             },
         );
         self.db().set_pid(&id, launched.pid)?;
@@ -1842,6 +2239,8 @@ impl Manager {
         tokio::spawn(async move {
             if mon.wait_for(|v| *v).await.is_ok() {
                 me.on_exit(&id3, gen).await;
+                #[cfg(test)]
+                me.exit_probe.finished.fetch_add(1, Ordering::SeqCst);
             }
         });
         // P1-1: the file the VMM opened is still the one that was hashed (a reinstall renames a new inode over the
@@ -1866,9 +2265,9 @@ impl Manager {
         // nothing else of the base is cleaned (#80 Minor #1: no Phase 3 hygiene).
         if row.isolated && row.base.is_some() && !resume {
             let root = self.cfg.isolate_root.to_string_lossy().into_owned();
-            let argv = isolate_argv(&root, &isolate.extra, &isolate.preserve);
+            let argv = isolate_argv(&root, &isolate.extra, &isolate.preserve, &targets, &carried);
             let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
-            // The removal is quick; the bound is for `fstrim` of a large (64 GiB), freshly written upper, so it is
+            // The removal is quick; the bound is for `fstrim` of a large (up to 256 GiB), freshly written upper, so it is
             // the warm save's own FITRIM bound (SBX_SNAP_PREPARE_TIMEOUT_S, 300 s by default), never under 60 s.
             let to = Duration::from_secs(self.cfg.snap_prepare_timeout_s.max(60));
             let (code, err) = vsock::exec_simple(&uds, &argv, to).await.map_err(|e| {
@@ -1899,15 +2298,26 @@ impl Manager {
     }
 
     /// Kill the VMM, delete the TAP (and its L2 chain and pinned neighbour), drop leases; optionally
-    /// delete the disks.
-    fn teardown(&self, row: &Row, final_state: &str, remove_files: bool) {
-        self.teardown_ex(row, final_state, remove_files, None)
+    /// delete the disks. `error` (why it ended) is written in the same statement as the final state, so no reader and
+    /// no crash ever sees one without the other; `None` keeps the error the row has.
+    fn teardown(&self, row: &Row, final_state: &str, remove_files: bool, error: Option<&str>) -> bool {
+        self.teardown_ex(row, final_state, remove_files, None, error)
     }
 
     /// [`Self::teardown`]; with `needs_fsck` the row's flag is set in the same statement as its final
     /// state, and a persistent sandbox's upper is never removed because its reclaim failed (only `remove_files`, a
     /// forced destroy, removes it).
-    fn teardown_ex(&self, row: &Row, final_state: &str, remove_files: bool, needs_fsck: Option<bool>) {
+    ///
+    /// `false` when the final state could not be written (logged): the VMM, TAP and files are dealt with, but the row
+    /// is as it was, leases included.
+    fn teardown_ex(
+        &self,
+        row: &Row,
+        final_state: &str,
+        remove_files: bool,
+        needs_fsck: Option<bool>,
+        error: Option<&str>,
+    ) -> bool {
         // Phase 5g: what the kept upper allocates once dormant (`None`: no kept upper, or not measured).
         let mut alloc: Option<u64> = None;
         // Phase 4: no endpoint outlives a running VM, whatever ends it.
@@ -1959,41 +2369,109 @@ impl Manager {
             }
         }
         let released = match needs_fsck {
-            Some(f) => self.db().release_dormant(&row.id, final_state, alloc, f),
-            None => self.db().release_with_alloc(&row.id, final_state, alloc),
+            Some(f) => self.db().release_dormant(&row.id, final_state, alloc, f, error),
+            None => self.db().release_with_alloc(&row.id, final_state, alloc, error),
         };
-        if let Err(e) = released {
-            eprintln!("home-sandboxd: {}: {e}", row.id);
+        if let Err(e) = &released {
+            // The row does not say why it ended, so the journal must.
+            eprintln!(
+                "home-sandboxd: {}: could not be recorded as {final_state} (error {error:?}): {e}",
+                row.id
+            );
+        }
+        released.is_ok()
+    }
+
+    /// Try `id`'s sandbox lock for the exit monitor of its VMM `gen`, never waiting and never creating a lock entry.
+    /// Both maps stay locked for the try: a teardown takes its `Proc` out of `procs` before it lets go of the sandbox
+    /// lock, so while the `Proc` is still there the lock is either its holder's (`Busy`) or free because nobody tore
+    /// this VMM down (`Held`). A monitor therefore never holds the lock of a sandbox that a stop already settled. A
+    /// current `Proc` without a lock entry is a bug, and its exit is lost until the next startup reconcile: logged.
+    fn try_exit_lock(&self, id: &str, gen: u64) -> ExitLock {
+        let procs = self.procs.lock().unwrap_or_else(|p| p.into_inner());
+        if procs.get(id).map(|p| p.gen) != Some(gen) {
+            return ExitLock::Gone;
+        }
+        let locks = self.locks.lock().unwrap_or_else(|p| p.into_inner());
+        // Every current VMM was booted under its sandbox's lock, whose entry goes only after its `Proc`, once the row
+        // is `destroyed`.
+        let Some(lock) = locks.get(id).cloned() else {
+            eprintln!(
+                "home-sandboxd: {id}: its VMM exited but the sandbox has no lock entry: left for the startup reconcile"
+            );
+            return ExitLock::Gone;
+        };
+        match lock.try_lock_owned() {
+            Ok(guard) => ExitLock::Held(guard),
+            Err(_) => ExitLock::Busy,
         }
     }
 
     /// The VMM `gen` of sandbox `id` exited. Only the sandbox's current VMM counts: the monitor of a VMM that a stop
     /// already tore down may run late, after a `resume` booted a new VMM under the same id, and must not touch it.
+    ///
+    /// Nor may it touch the sandbox lock then: a stop's caller may evict or reap the sandbox at once, and both pass
+    /// over a busy one ([`Self::try_exit_lock`]). So it never queues on that lock; while another operation holds it,
+    /// it waits for its own VMM to be torn down or tries again shortly.
     pub(crate) async fn on_exit(&self, id: &str, gen: u64) {
-        let live = matches!(self.db().get(id), Ok(Some(r)) if ACTIVE_STATES.contains(&r.state.as_str()));
-        if !live {
-            return; // already stopped/destroyed: no lock entry is (re)created
+        let (mut removed, sigterm) = {
+            let procs = self.procs.lock().unwrap_or_else(|p| p.into_inner());
+            match procs.get(id) {
+                Some(p) if p.gen == gen => (p.removed.subscribe(), p.died_of_sigterm()),
+                _ => return, // already torn down
+            }
+        };
+        #[cfg(test)]
+        {
+            self.exit_probe.current.fetch_add(1, Ordering::SeqCst);
+            drop(self.exit_probe.gate.read().await);
         }
-        // A SIGTERM: wait (before taking the sandbox lock) for the daemon's own, if the unit is stopping.
-        let sigterm = self.died_of_sigterm(id, Some(gen));
+        // A SIGTERM: wait (before taking the sandbox lock) for the daemon's own, if the unit is stopping; no longer than
+        // a stop or destroy takes to tear this VMM down.
         if sigterm {
-            self.unit_is_stopping().await;
-        }
-        let lock = self.lock_for(id);
-        let _g = lock.lock().await;
-        let current = self
-            .procs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(id)
-            .map(|p| p.gen);
-        if current != Some(gen) {
-            return;
+            tokio::select! {
+                _ = self.unit_is_stopping() => {}
+                _ = removed.changed() => {}
+            }
         }
         // #255 P2-A: a VMM that went down with the unit leaves its row live: the next startup reconcile destroys it,
-        // as it does every starting/running/stopping sandbox.
-        if self.shutting_down() {
-            eprintln!("home-sandboxd: {id}: VMM exited while the unit stops: left for the startup reconcile");
+        // as it does every starting/running/stopping sandbox. Asked before every try, so a monitor neither polls for
+        // nor takes a lock it has no use for, and once more with the lock held.
+        let left_for_reconcile = || {
+            let left = self.shutting_down();
+            if left {
+                eprintln!(
+                    "home-sandboxd: {id}: VMM exited while the unit stops: left for the startup reconcile"
+                );
+            }
+            left
+        };
+        let mut backoff = EXIT_LOCK_BACKOFF_MIN;
+        let _g = loop {
+            if left_for_reconcile() {
+                return;
+            }
+            match self.try_exit_lock(id, gen) {
+                ExitLock::Held(guard) => break guard,
+                ExitLock::Gone => return,
+                ExitLock::Busy => {}
+            }
+            #[cfg(test)]
+            self.exit_probe.busy.fetch_add(1, Ordering::SeqCst);
+            tokio::select! {
+                _ = removed.changed() => {}
+                _ = tokio::time::sleep(backoff) => backoff = (backoff * 2).min(EXIT_LOCK_BACKOFF_MAX),
+            }
+        };
+        #[cfg(test)]
+        {
+            self.exit_probe.acquired.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(
+                self.exit_probe.hold_ms.load(Ordering::SeqCst),
+            ))
+            .await;
+        }
+        if left_for_reconcile() {
             return;
         }
         // Bind first: an `if let` scrutinee would keep the DB guard alive through teardown (deadlock).
@@ -2003,42 +2481,38 @@ impl Manager {
                 if first_boot_unfinished(&row) {
                     // Step 4 round 2 M2: the startup reconcile's rule, live: never `stopped` (a resume would boot an
                     // upper its first boot never finished), `failed` with its files kept and flagged.
-                    self.teardown_ex(&row, "failed", false, Some(true));
-                    let _ = self.db().set_error(id, FIRST_BOOT_EXITED);
+                    self.teardown_ex(&row, "failed", false, Some(true), Some(FIRST_BOOT_EXITED));
                 } else if row.persistent {
                     // OSS Phase 2: an unexpected exit (OOM kill, a crash, an outside SIGTERM) never makes a persistent
                     // sandbox `failed` (terminal, reaped): `stopped`, its upper kept, checked before its next boot.
-                    self.teardown_ex(&row, "stopped", false, Some(true));
                     let why = if sigterm {
                         SIGTERM_OUTSIDE_UNIT_STOP
                     } else {
                         "VM exited"
                     };
-                    let _ = self.db().set_error(id, why);
+                    self.teardown_ex(&row, "stopped", false, Some(true), Some(why));
                 } else if sigterm {
                     // #271 m-A: killed from outside a unit stop (its upper cut mid-write): `failed`, never resumed;
                     // the TTL reap or the next reconcile removes it.
-                    self.teardown(&row, "failed", false);
-                    let _ = self.db().set_error(id, SIGTERM_OUTSIDE_UNIT_STOP);
+                    self.teardown(&row, "failed", false, Some(SIGTERM_OUTSIDE_UNIT_STOP));
                 } else {
                     // Its upper was cut mid-write too: checked before its next boot.
-                    self.teardown_ex(&row, "stopped", false, Some(true));
-                    let _ = self.db().set_error(id, "VM exited");
+                    self.teardown_ex(&row, "stopped", false, Some(true), Some("VM exited"));
                 }
             }
         }
     }
 
     /// `stop` (graceful: guest syncs its disks and powers off) or `kill` (now). Keeps the upper disk until
-    /// destroy.
-    pub async fn stop(&self, id: &str, graceful: bool) -> Result<Row, Fail> {
+    /// destroy. `sel`: the caller's label selector ([`Self::within`]).
+    pub async fn stop(&self, id: &str, graceful: bool, sel: Option<&Selector>) -> Result<Row, Fail> {
         self.get(id)?; // unknown ids never get a lock entry
                        // Phase 5f (#554 M1): no balloon pulse starts on it from here on, and one in flight stops (and deflates).
         let _no_pulse = self.balloon.freeze(id);
         self.balloon.cancel(id);
-        let lock = self.lock_for(id);
-        let _g = lock.lock().await;
+        let _g = self.lock_sandbox(id).await;
         let row = self.get(id)?;
+        Self::within(sel, &row)?;
         if matches!(row.state.as_str(), "stopped" | "failed") {
             return Ok(row);
         }
@@ -2068,37 +2542,37 @@ impl Manager {
         if self.shutting_down() {
             return Err(Fail::Capacity("home-sandboxd is shutting down".into()));
         }
-        if self.died_of_sigterm(id, None) {
+        if self.died_of_sigterm(id) {
             if self.unit_is_stopping().await {
                 return Err(Fail::Capacity("home-sandboxd is shutting down".into()));
             }
             // #271 m-A: as `on_exit`: never `stopped` on an upper cut mid-write. OSS Phase 2: a persistent one is,
             // with `needs_fsck`, never `failed` (unless its first boot never finished, M2).
             if first_boot_unfinished(&row) {
-                self.teardown_and_reap_ex(&row, "failed", false, Some(true)).await;
-                let _ = self.db().set_error(id, FIRST_BOOT_EXITED);
+                self.teardown_and_reap_ex(&row, "failed", false, Some(true), Some(FIRST_BOOT_EXITED))
+                    .await;
                 return self.get(id);
             }
+            let why = Some(SIGTERM_OUTSIDE_UNIT_STOP);
             if row.persistent {
-                self.teardown_and_reap_ex(&row, "stopped", false, Some(true))
+                self.teardown_and_reap_ex(&row, "stopped", false, Some(true), why)
                     .await;
             } else {
-                self.teardown_and_reap(&row, "failed", false).await;
+                self.teardown_and_reap(&row, "failed", false, why).await;
             }
-            let _ = self.db().set_error(id, SIGTERM_OUTSIDE_UNIT_STOP);
             return self.get(id);
         }
         // Step 4 round 2 M2: a persistent sandbox stopped before its first boot finished (a stop that won the sandbox
         // lock before the create's boot) has no upper worth resuming, perhaps none at all: `failed`, as the startup
         // reconcile would make it, never `stopped` (a resume would fail on it, back to `stopped`, forever).
         if first_boot_unfinished(&row) {
-            self.teardown_and_reap_ex(&row, "failed", false, Some(true)).await;
-            let _ = self.db().set_error(id, FIRST_BOOT_STOPPED);
+            self.teardown_and_reap_ex(&row, "failed", false, Some(true), Some(FIRST_BOOT_STOPPED))
+                .await;
             return self.get(id);
         }
         // A sandbox killed (or not down within the graceful window) needs an `e2fsck` before its next boot, ephemeral or
         // persistent; a clean guest shutdown does not.
-        self.teardown_and_reap_ex(&row, "stopped", false, Some(!clean))
+        self.teardown_and_reap_ex(&row, "stopped", false, Some(!clean), None)
             .await;
         self.get(id)
     }
@@ -2113,9 +2587,15 @@ impl Manager {
     }
 
     /// `teardown`, then wait (at most 10 s) for the VMM to really exit: its guest RAM is only back in
-    /// `MemAvailable` then, and the next create's admission reads exactly that.
-    async fn teardown_and_reap(&self, row: &Row, final_state: &str, remove_files: bool) {
-        self.teardown_and_reap_ex(row, final_state, remove_files, None)
+    /// `MemAvailable` then, and the next create's admission reads exactly that. `false` as for [`Self::teardown_ex`].
+    async fn teardown_and_reap(
+        &self,
+        row: &Row,
+        final_state: &str,
+        remove_files: bool,
+        error: Option<&str>,
+    ) -> bool {
+        self.teardown_and_reap_ex(row, final_state, remove_files, None, error)
             .await
     }
 
@@ -2126,14 +2606,15 @@ impl Manager {
         final_state: &str,
         remove_files: bool,
         needs_fsck: Option<bool>,
-    ) {
+        error: Option<&str>,
+    ) -> bool {
         let exited = self
             .procs
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(&row.id)
             .map(|p| p.exited.clone());
-        self.teardown_ex(row, final_state, remove_files, needs_fsck);
+        let recorded = self.teardown_ex(row, final_state, remove_files, needs_fsck, error);
         if let Some(mut rx) = exited {
             if tokio::time::timeout(Duration::from_secs(10), rx.wait_for(|v| *v))
                 .await
@@ -2150,50 +2631,59 @@ impl Manager {
                 }
             }
         }
+        recorded
     }
 
     /// Idempotent: unknown or already destroyed is success. OSS Phase 2: a persistent sandbox is refused
     /// (`409 persistent_sandbox`, nothing stopped); see [`Self::destroy_with`].
     pub async fn destroy(&self, id: &str) -> Result<(), Fail> {
-        self.destroy_inner(id, false, false).await
+        self.destroy_inner(id, false, None).await
     }
 
     /// OSS Phase 2 `DELETE /v1/sandboxes/{id}?force=`: [`Self::destroy`]; with `force` a persistent sandbox is
-    /// destroyed too (stopped, its files removed, its name freed; its base pin goes with its row).
-    pub async fn destroy_with(&self, id: &str, force: bool) -> Result<(), Fail> {
-        self.destroy_inner(id, false, force).await
+    /// destroyed too (stopped, its files removed, its name freed; its base pin goes with its row). `sel`: the caller's
+    /// label selector ([`Self::within`]).
+    pub async fn destroy_with(&self, id: &str, force: bool, sel: Option<&Selector>) -> Result<(), Fail> {
+        self.destroy_inner(id, force, sel).await
     }
 
-    /// `destroy`; with `expire`, a `stopped` row is marked expired (its kept upper was reaped by the watchdog, so a
-    /// later `resume` is `snapshot_expired`), under the same lock. A persistent row only with `force`.
-    async fn destroy_inner(&self, id: &str, expire: bool, force: bool) -> Result<(), Fail> {
+    /// `destroy`: a persistent row only with `force`.
+    async fn destroy_inner(&self, id: &str, force: bool, sel: Option<&Selector>) -> Result<(), Fail> {
         Self::check_id(id)?;
         let _no_pulse = self.balloon.freeze(id);
         self.balloon.cancel(id);
-        let lock = self.lock_for(id);
-        let _g = lock.lock().await;
-        self.destroy_held(id, expire, force).await
+        let _g = self.lock_sandbox(id).await;
+        self.destroy_held(id, false, force, sel).await
     }
 
     /// P2-4: the watchdog's reap of `id` (`destroy` with `expire`), but never waiting for its sandbox lock: `Ok(false)`
     /// at once when another operation holds it (a stopped export streaming at its client's pace, a resume, a save),
     /// and the next tick tries again. One busy sandbox never holds back the TTL stops, the other reaps or the tier-2
     /// eviction of a tick.
-    async fn reap_if_idle(&self, id: &str) -> Result<bool, Fail> {
+    pub(crate) async fn reap_if_idle(&self, id: &str) -> Result<bool, Fail> {
         Self::check_id(id)?;
         let Ok(_g) = self.lock_for(id).try_lock_owned() else {
             return Ok(false);
         };
         let _no_pulse = self.balloon.freeze(id);
         self.balloon.cancel(id);
-        self.destroy_held(id, true, false).await.map(|()| true)
+        self.destroy_held(id, true, false, None).await.map(|()| true)
     }
 
-    /// [`Self::destroy_inner`] once `id`'s sandbox lock is held.
-    async fn destroy_held(&self, id: &str, expire: bool, force: bool) -> Result<(), Fail> {
+    /// [`Self::destroy_inner`] once `id`'s sandbox lock is held. With `expire`, a `stopped` row is marked expired (its
+    /// kept upper was reaped by the watchdog, so a later `resume` is `snapshot_expired`), under the same lock. An error
+    /// leaves the row, and with it the `locks` entry, so the destroy can be asked for again (a reap: at the next tick).
+    async fn destroy_held(
+        &self,
+        id: &str,
+        expire: bool,
+        force: bool,
+        sel: Option<&Selector>,
+    ) -> Result<(), Fail> {
         let row = self.db().get(id).map_err(internal)?;
         if let Some(row) = row {
             if row.state != "destroyed" {
+                Self::within(sel, &row)?;
                 if row.persistent && !force {
                     return Err(coded(
                         409,
@@ -2202,10 +2692,12 @@ impl Manager {
                     ));
                 }
                 self.destroy_locked(&row, expire).await?;
+                self.metrics
+                    .destroyed(if expire { Trigger::Reap } else { Trigger::Api });
             }
         }
         self.forget_fsck_timeout(id);
-        self.locks.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
+        self.forget_lock(id);
         Ok(())
     }
 
@@ -2215,8 +2707,129 @@ impl Manager {
         if expire && row.state == "stopped" {
             self.db().set_expired(&row.id).map_err(internal)?;
         }
-        self.teardown_and_reap(row, "destroyed", true).await;
-        Ok(())
+        if self.teardown_and_reap(row, "destroyed", true, None).await {
+            Ok(())
+        } else {
+            Err(internal(format!(
+                "sandbox {} was torn down but could not be recorded as destroyed: destroy it again",
+                row.id
+            )))
+        }
+    }
+
+    /// `POST /v1/sandboxes/bulk-kill`: destroy every sandbox `filter` matches, as [`Self::destroy_with`] does each.
+    /// `filter` is `req`'s labels and states narrowed to what `who` sees; all of its matches are taken, by id, and each
+    /// ends up in one list of the report. A persistent one is left alone without `force`. With `dry_run` that is all:
+    /// one read, no lock, nothing touched.
+    ///
+    /// Otherwise at most [`BULK_KILL_CONCURRENCY`] of them are worked on at a time ([`Self::bulk_kill_one`]), in a task
+    /// of its own: a client that hangs up does not leave the rest standing.
+    pub async fn bulk_kill(
+        self: &Arc<Self>,
+        who: &Principal,
+        filter: &ListFilter,
+        req: BulkKillReq,
+    ) -> Result<BulkKillReport, Fail> {
+        self.metrics.bulk_kill(req.dry_run);
+        let mut rows = self.db().list_all_filtered(filter).map_err(internal)?;
+        // A base build's sandbox is no scoped token's to touch, here as by its id.
+        rows.retain(|r| who.is_root() || !crate::base_build::is_builder(&r.labels));
+        if req.dry_run {
+            let all = rows.into_iter().map(|r| {
+                if r.persistent && !req.force {
+                    BulkKillOne::skipped(&r, ERR_PERSISTENT_SANDBOX)
+                } else {
+                    BulkKillOne::WouldKill(r.id)
+                }
+            });
+            return Ok(BulkKillReport::new(true, all.collect()));
+        }
+        let (me, who, req) = (self.clone(), who.clone(), Arc::new(req));
+        tokio::spawn(async move {
+            let all = futures_util::stream::iter(rows)
+                .map(|row| {
+                    let (me, who, req) = (me.clone(), who.clone(), req.clone());
+                    async move { me.bulk_kill_one(&who, &req, row).await }
+                })
+                .buffer_unordered(BULK_KILL_CONCURRENCY)
+                .collect()
+                .await;
+            BulkKillReport::new(false, all)
+        })
+        .await
+        .map_err(|e| Fail::Internal(e.to_string()))
+    }
+
+    /// Destroy one sandbox of a bulk kill; `was`: its row when it was matched. It may have changed since, so once its
+    /// lock is held it must still be one `who` sees and `req` asks for, and `who`'s token still be good. A sandbox
+    /// `who` no longer sees is reported as it was, never as it is now.
+    async fn bulk_kill_one(self: &Arc<Self>, who: &Principal, req: &BulkKillReq, was: Row) -> BulkKillOne {
+        if was.persistent && !req.force {
+            return BulkKillOne::skipped(&was, ERR_PERSISTENT_SANDBOX);
+        }
+        let id = was.id.clone();
+        let inactive = |id| BulkKillOne::failed(id, "unauthorized", "token is no longer active");
+        if auth::still_authentic(self, who).is_none() {
+            return inactive(id);
+        }
+        let _no_pulse = self.balloon.freeze(&id);
+        self.balloon.cancel(&id);
+        let Ok(_g) = tokio::time::timeout(BULK_KILL_LOCK_TIMEOUT, self.lock_sandbox(&id)).await else {
+            return BulkKillOne::failed(id, "conflict", "sandbox lock busy; retry or destroy individually");
+        };
+        let unread = |id: String, e: String| {
+            eprintln!("home-sandboxd: {id}: bulk kill: {e}");
+            BulkKillOne::failed(id, "internal", "the state database could not be read")
+        };
+        // Bind first: the DB guard must be gone before `locks` is taken below.
+        let row = self.db().get(&id);
+        let row = match row {
+            Err(e) => return unread(id, e),
+            Ok(Some(r)) if r.state != "destroyed" => r,
+            Ok(_) => {
+                self.forget_lock(&id);
+                let gone = Row {
+                    state: "destroyed".into(),
+                    ..was
+                };
+                return BulkKillOne::skipped(&gone, "already_destroyed");
+            }
+        };
+        if auth::still_authentic(self, who).is_none() {
+            return inactive(id);
+        }
+        // Again under the lock: a base may be being built in it, as [`Self::bulk_kill`] asked before.
+        let seen =
+            who.sees(&row.id, &row.labels) && (who.is_root() || !crate::base_build::is_builder(&row.labels));
+        let asked = auth::labels_match(&req.labels, &row.labels)
+            && (req.states.is_empty() || req.states.contains(&row.state));
+        if !(seen && asked) {
+            return BulkKillOne::skipped(if seen { &row } else { &was }, "selector_changed");
+        }
+        if row.persistent && !req.force {
+            return BulkKillOne::skipped(&row, ERR_PERSISTENT_SANDBOX);
+        }
+        // A teardown runs `ip` and `nft` and deletes files before it first waits: on the blocking pool, so a batch of
+        // them never holds up the workers that answer everyone else.
+        let me = self.clone();
+        let done = tokio::task::spawn_blocking(move || {
+            tokio::runtime::Handle::current().block_on(me.destroy_locked(&row, false))
+        })
+        .await;
+        // A teardown whose state could not be recorded is an error, and leaves the row and the `locks` entry.
+        let after = self.db().get(&id);
+        match (done, after) {
+            (Ok(Ok(())), Ok(r)) if !r.as_ref().is_some_and(|r| r.state != "destroyed") => {}
+            (_, Err(e)) => return unread(id, e),
+            (done, _) => {
+                eprintln!("home-sandboxd: {id}: bulk kill: not destroyed: {done:?}");
+                return BulkKillOne::failed(id, "internal", "the sandbox could not be destroyed");
+            }
+        }
+        self.metrics.destroyed(Trigger::BulkKill);
+        self.forget_fsck_timeout(&id);
+        self.forget_lock(&id);
+        BulkKillOne::Killed(id)
     }
 
     /// Phase 4 `POST /v1/sandboxes/{id}/resume`. `running` and `starting` answer at once; `stopping` is
@@ -2229,35 +2842,50 @@ impl Manager {
     ///
     /// Runs in its own task, as a rebase does: an `e2fsck` of the upper may outlast the caller (a client may give
     /// this call 5 s), and a request dropped halfway would free the sandbox lock with that `e2fsck` still writing.
-    pub async fn resume(self: &Arc<Self>, id: &str) -> Result<Resumed, Fail> {
-        let (me, id) = (self.clone(), id.to_string());
-        tokio::spawn(async move { me.resume_task(&id).await })
-            .await
-            .map_err(|e| Fail::Internal(e.to_string()))?
+    ///
+    /// `sel`: the caller's label selector ([`Self::within`]).
+    pub async fn resume(self: &Arc<Self>, id: &str, sel: Option<&Selector>) -> Result<Resumed, Fail> {
+        let (me, id, sel) = (self.clone(), id.to_string(), sel.cloned());
+        tokio::spawn(async move {
+            let t0 = Instant::now();
+            let r = me.resume_task(&id, sel.as_ref()).await;
+            let outcome = match &r {
+                Ok(Resumed::Accepted) => Some(Outcome::Admitted),
+                // It runs already: nothing was decided.
+                Ok(_) => None,
+                Err(f) => Some(Outcome::of(f)),
+            };
+            if let Some(o) = outcome {
+                me.metrics.admission(Mode::Resume, o, t0.elapsed());
+            }
+            // An accepted one is counted by its boot.
+            if r.is_err() {
+                me.metrics.resumed(ResumeResult::Error);
+            }
+            r
+        })
+        .await
+        .map_err(|e| Fail::Internal(e.to_string()))?
     }
 
-    async fn resume_task(self: &Arc<Self>, id: &str) -> Result<Resumed, Fail> {
+    async fn resume_task(self: &Arc<Self>, id: &str, sel: Option<&Selector>) -> Result<Resumed, Fail> {
         Self::check_id(id)?;
         // Read without the lock first: a stop holds it for its whole graceful shutdown, and destroyed rows never get a
         // lock entry.
         let row = self.db().get(id).map_err(internal)?;
-        let row = row.ok_or_else(|| Fail::NotFound(format!("no sandbox {id}")))?;
+        let row = row.ok_or_else(|| Self::no_sandbox(id))?;
+        Self::within(sel, &row)?;
         match row.state.as_str() {
             "running" => return Ok(Resumed::Running),
             "starting" => return Ok(Resumed::Starting),
             "stopped" => {}
             other => return Err(Self::not_resumable(id, other, &row)),
         }
-        let lock = self.lock_for(id);
-        let _g = lock.lock().await;
-        // Not `get`: a sandbox evicted or reaped while we waited is `snapshot_expired`, not `404`. Its lock entry goes
-        // with it (an evicted or destroyed id never needs one again).
+        let _g = self.lock_sandbox(id).await;
+        // Not `get`: a sandbox evicted or reaped while we waited is `snapshot_expired`, not `404`.
         let row = self.db().get(id).map_err(internal)?;
-        let gone = !matches!(&row, Some(r) if r.state != "destroyed");
-        if gone {
-            self.locks.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
-        }
-        let row = row.ok_or_else(|| Fail::NotFound(format!("no sandbox {id}")))?;
+        let row = row.ok_or_else(|| Self::no_sandbox(id))?;
+        Self::within(sel, &row)?;
         match row.state.as_str() {
             "running" => return Ok(Resumed::Running),
             "starting" => return Ok(Resumed::Starting),
@@ -2291,8 +2919,7 @@ impl Manager {
         // `snapshot_expired` (Phase 5 P1), not `resume_failed`: the client treats only `snapshot_expired` / `not_found` as
         // unresumable. Checked before admission, so a full host never answers a dead sandbox `503` (which the client retries
         // forever while its upper keeps holding disk).
-        // OSS Phase 2: a persistent sandbox's pinned `.store/<sha256>.erofs` first, so it resumes whatever its alias
-        // now points to (or whether it still exists).
+        // Its `.store/<sha256>.erofs` first, so it resumes whatever its alias now points to (or whether it still exists).
         let base = row.base_image().to_string();
         let path = self.rootfs_for(&row).ok_or_else(|| {
             coded(
@@ -2440,15 +3067,21 @@ impl Manager {
 
     /// Phase 4 `POST /v1/sandboxes/{id}/endpoints`: an HTTPS URL for guest `port` of a running sandbox, private (a
     /// `_token` key) unless `public` (only for an `open` sandbox). Under the sandbox's lock, so a stop that follows
-    /// always revokes it.
-    pub async fn open_endpoint(&self, id: &str, port: u16, public: bool) -> Result<Opened, Fail> {
+    /// always revokes it. `sel`: the caller's label selector ([`Self::within`]).
+    pub async fn open_endpoint(
+        &self,
+        id: &str,
+        port: u16,
+        public: bool,
+        sel: Option<&Selector>,
+    ) -> Result<Opened, Fail> {
         if port == 0 {
             return Err(coded(400, "invalid_input", "port must be 1..=65535"));
         }
         self.get(id)?;
-        let lock = self.lock_for(id);
-        let _g = lock.lock().await;
+        let _g = self.lock_sandbox(id).await;
         let row = self.get(id)?;
+        Self::within(sel, &row)?;
         if row.state != "running" {
             return Err(coded(
                 409,
@@ -2477,6 +3110,27 @@ impl Manager {
             EpErr::Unconfigured(m) => coded(503, "endpoint_unconfigured", m),
             EpErr::NoPort(m) => Fail::Capacity(m),
         })
+    }
+
+    /// `DELETE /v1/sandboxes/{id}/endpoints/{port}`: revoke one endpoint of a sandbox and nothing else of it. `true`
+    /// when it was open. Idempotent in every state but `destroyed` (`404`): what is not open is already revoked,
+    /// whatever the state, the inbound mode or the endpoint configuration. Under the sandbox's lock, so it never
+    /// interleaves with an open or a teardown.
+    pub async fn revoke_endpoint(
+        &self,
+        id: &str,
+        port: u16,
+        public: bool,
+        sel: Option<&Selector>,
+    ) -> Result<bool, Fail> {
+        if port == 0 {
+            return Err(coded(400, "invalid_input", "port must be 1..=65535"));
+        }
+        // Before the lock: an unknown id never gets a `locks` entry.
+        self.get(id)?;
+        let _g = self.lock_sandbox(id).await;
+        Self::within(sel, &self.get(id)?)?;
+        Ok(self.endpoints.revoke_port(id, port, public))
     }
 
     /// One watchdog pass (P2-3): re-check the pool floor (statvfs outside every lock, with a timeout),
@@ -2527,7 +3181,7 @@ impl Manager {
             eprintln!("home-sandboxd: {id}: stopping: its ttl_s ran out");
             let me = self.clone();
             tokio::spawn(async move {
-                if let Err(e) = me.stop(&id, true).await {
+                if let Err(e) = me.stop(&id, true, None).await {
                     eprintln!("home-sandboxd: {id}: ttl stop: {e:?}");
                 }
                 me.ttl_stopping
@@ -2658,13 +3312,25 @@ impl Manager {
             .join(format!("snap-{}.ext4", &storage::new_id()[4..]));
         let _clone_guard = RemoveOnDrop(clone.clone());
         // Capture under the sandbox lock; it is released as soon as the private clone exists.
-        let (row, prep, freeze_ms, reflinked, alloc_before, alloc_after) = {
-            let lock = self.lock_for(id);
-            let _g = lock.lock().await;
+        let (row, carried, prep, freeze_ms, reflinked, alloc_before, alloc_after) = {
+            let _g = self.lock_sandbox(id).await;
             let row = self.get(id)?;
+            Self::within(req.selector.as_ref(), &row)?;
             if row.base_sha256.as_deref() != Some(base_sha.as_str()) {
                 return Err(Fail::Conflict(format!("sandbox {id} changed during the save")));
             }
+            // With the disk goes what has to be scrubbed on it. The present base's part is looked up again by whoever
+            // needs it, and a record that cannot be read refuses them then: it is no reason to refuse the save.
+            let carried = crate::base_build::carried_from_row(&row.scrub_targets)
+                .and_then(|old| {
+                    let now = crate::base_build::scrub_targets_of(&self.cfg, &base_sha, Some(&base_path))
+                        .unwrap_or_else(|e| {
+                            eprintln!("home-sandboxd: warm base {name}: {e}");
+                            ScrubTargets::default()
+                        });
+                    crate::base_build::union(old, now)
+                })
+                .map_err(|e| Fail::Conflict(format!("sandbox {id} cannot be saved: {e}")))?;
             let upper = storage::vm_dir(&self.cfg, id).join("upper.ext4");
             let before = storage::upper_allocated(&self.cfg, id).unwrap_or(0);
             let (u, c) = (upper.clone(), clone.clone());
@@ -2719,7 +3385,7 @@ impl Manager {
                         Err(e) => return Err(Fail::Agent(format!("thaw: {e}"))),
                     }
                     let after = storage::upper_allocated(&self.cfg, id).unwrap_or(0);
-                    (row, prep, freeze_ms, reflinked, before, after)
+                    (row, carried, prep, freeze_ms, reflinked, before, after)
                 }
                 "stopped" => {
                     let reflinked = tokio::task::spawn_blocking(move || storage::clone_file(&u, &c))
@@ -2728,6 +3394,7 @@ impl Manager {
                         .map_err(Fail::Internal)?;
                     (
                         row,
+                        carried,
                         sbx_proto::SnapshotPrep::default(),
                         0,
                         reflinked,
@@ -2766,6 +3433,7 @@ impl Manager {
             clone.clone(),
         );
         let (n2, b2) = (name.clone(), base.clone());
+        let (base_lock, cfg) = (self.base_lock.clone(), self.cfg.clone());
         let saved = tokio::task::spawn_blocking(move || {
             let check = move || -> Result<(), String> {
                 let d = probe.disk(&root).map_err(|e| e.to_string())?;
@@ -2778,15 +3446,28 @@ impl Manager {
                 }
                 Ok(())
             };
+            // A base of this name may have been built while this ran: decided again, under the lock its install holds, and
+            // that lock kept until the warm base is committed.
+            let guard = || -> Result<Box<dyn std::any::Any>, SnapError> {
+                let held = base_lock.clone().blocking_lock_owned();
+                match storage::base_path(&cfg, &n2) {
+                    None => Ok(Box::new(held)),
+                    Some(_) => Err(SnapError::Busy(format!(
+                        "{n2} is an EROFS base by now: pick another warm base name"
+                    ))),
+                }
+            };
             let opts = SaveOpts {
                 name: &n2,
                 base_image: &b2,
                 base_sha256: &base_sha,
+                scrub_targets: carried,
                 level,
                 max_compressed: Some(budget),
                 check: Some(&check),
                 threads,
                 replace,
+                commit_guard: Some(&guard),
             };
             // A failed save collects the chunks it wrote itself (P2-5).
             store.save(&c, &opts)
@@ -2945,38 +3626,32 @@ impl Manager {
     }
 
     /// A sandbox id (`sbx_<16 hex>`, as it is) or the name of a non-destroyed sandbox (its id; `404 not_found` when no
-    /// such sandbox); anything else is `400 invalid_input`. Every `/v1/sandboxes/{id}...` route takes either.
+    /// such sandbox); anything else is the `400 bad_request` of [`Self::get`]. Every `/v1/sandboxes/{id}...` route
+    /// takes either.
     pub fn resolve_id(&self, s: &str) -> Result<String, Fail> {
-        if storage::valid_id(s) {
-            return Ok(s.to_string());
-        }
         if storage::valid_sandbox_name(s) {
             return self
                 .db()
                 .id_by_name(s)
                 .map_err(internal)?
-                .ok_or_else(|| coded(404, ERR_NOT_FOUND, format!("no sandbox named {s}")));
+                .ok_or_else(|| Self::no_sandbox(s));
         }
-        Err(coded(
-            400,
-            ERR_INVALID_INPUT,
-            "not a sandbox id (sbx_<16 hex>) or name",
-        ))
+        Self::check_id(s).map(|()| s.to_string())
     }
 
-    /// The EROFS file `row` boots on: a persistent sandbox's pinned `.store/<base_sha256>.erofs` when it exists (an
-    /// alias moved to a newer build or removed does not strand it), else its base by name ([`storage::base_path`]).
+    /// The EROFS file `row` boots on: the `.store/<base_sha256>.erofs` it was pinned to or first booted on when that is
+    /// there (an alias moved to a newer build or removed strands no sandbox: the GC keeps what a row names), else its
+    /// base by name ([`storage::base_path`]).
     pub fn rootfs_for(&self, row: &Row) -> Option<PathBuf> {
-        if row.persistent {
-            if let Some(p) = row
-                .base_sha256
-                .as_deref()
-                .and_then(|sha| storage::store_base_path(&self.cfg, sha))
-            {
-                return Some(p);
-            }
-        }
-        storage::base_path(&self.cfg, row.base_image())
+        row.base_sha256
+            .as_deref()
+            .and_then(|sha| storage::store_base_path(&self.cfg, sha))
+            .or_else(|| storage::base_path(&self.cfg, row.base_image()))
+    }
+
+    /// How this daemon's VMMs are confined, for `/v1/health`.
+    pub fn confinement(&self) -> crate::backend::Confinement {
+        self.backend.confinement()
     }
 
     /// The persistent ceiling for a pool of `total` bytes, and what the persistent sandboxes hold against it as
@@ -3247,9 +3922,21 @@ impl Manager {
             }
         }
         self.get(id)?; // unknown ids never get a lock entry
-        let lock = self.lock_for(id);
-        let _g = lock.lock().await;
+        let _g = self.lock_sandbox(id).await;
         let row = self.get(id)?;
+        Self::within(p.selector.as_ref(), &row)?;
+        if let Some(sel) = &p.selector {
+            if p.labels
+                .as_ref()
+                .is_some_and(|l| !crate::auth::labels_match(sel, l))
+            {
+                return Err(coded(
+                    403,
+                    ERR_FORBIDDEN,
+                    "labels must keep every key=value of this token's label selector",
+                ));
+            }
+        }
         if row.state == "failed" {
             return Err(Fail::Conflict(format!(
                 "sandbox {id} is failed: only DELETE applies"
@@ -3372,8 +4059,7 @@ impl Manager {
     /// deadline at any await: everything before the teardown leaves the row live (`stopping`), and the teardown
     /// itself does not await.
     async fn shutdown_persistent_one(&self, id: &str) -> bool {
-        let lock = self.lock_for(id);
-        let _g = lock.lock().await;
+        let _g = self.lock_sandbox(id).await;
         let row = match self.db().get(id) {
             Ok(Some(r)) if r.state == "running" && r.persistent => r,
             _ => return false,
@@ -3396,7 +4082,7 @@ impl Manager {
         if rx.wait_for(|v| *v).await.is_err() || !self.exited_cleanly(id) {
             return false;
         }
-        self.teardown_and_reap_ex(&row, "stopped", false, Some(false))
+        self.teardown_and_reap_ex(&row, "stopped", false, Some(false), None)
             .await;
         true
     }

@@ -33,12 +33,32 @@
 //! * `TcpConnect { port }` -> connects to the guest's own `127.0.0.1:<port>` (5 s timeout; never another address,
 //!   never port 0), answers `TcpConnected`, then splices the vsock connection and the TCP socket byte for byte in
 //!   both directions; an EOF on either side is passed on as a write shutdown on the other (see [`tcp_tunnel`]).
+//! * `FsStat`, `FsList`, `FsRead`, `FsWriteStart`, `FsMkdir`, `FsMove`, `FsRemove` -> files under the sync root, never
+//!   outside it (see [`fs`]); `FsWatchStart` -> changes to them as they happen (see [`watch`]).
+//! * `ProcStart` and the other `Proc*` requests -> processes that outlive the connection that started them (see
+//!   [`procs`]).
+//!
+//! At most [`MAX_ACTIVE_CONNS`] connections are served at once; one more is refused with `limit_exceeded`. Not counted,
+//! and never refused, are what the host must always get through with (`Ping`, `Shutdown`, signals, kills and
+//! `PrepareSnapshot`, of which one runs at a time) and the loopback tunnels, which the host itself bounds.
+//!
+//! In a base built from an OCI image, every exec and detached process takes the image's environment, working directory
+//! and user (see [`oci_runtime`]); the same binary is that base's PID 1 (see [`init`]) and builds such bases (see
+//! [`oci_build`]).
 
 mod exec_ctl;
+mod fs;
+pub mod init;
+pub mod oci_build;
+mod oci_registry;
+pub mod oci_runtime;
+pub mod oci_unpack;
+mod procs;
 mod pty;
 mod shutdown;
 pub mod snapshot;
 mod stdin_feed;
+mod watch;
 
 use exec_ctl::{
     ActiveExecs, ExecRegistration, KillWake, RegisterErr, ResizeOutcome, SignalOutcome, KILL_REAP_WAIT,
@@ -48,6 +68,7 @@ use stdin_feed::StdinFeed;
 use sbx_proto::{
     read_msg, valid_exec_id, valid_winsize, write_msg, ExecStart, Message, ProtoError, CHUNK, MAX_WINSIZE,
 };
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
@@ -55,7 +76,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -95,12 +116,52 @@ pub struct AgentConfig {
     /// `KEY=VALUE` defaults every exec gets (a base's `/etc/environment`, e.g. `TESTCONTAINERS_RYUK_DISABLED`);
     /// the request's own `env` wins, and `PATH` always stays the agent's.
     pub env_file: Option<PathBuf>,
+    /// The OCI image metadata of a base built from one, given once at start ([`oci_runtime`]) and never read from the
+    /// guest's own disk; `None` for every other base.
+    pub oci_runtime: Option<Arc<oci_runtime::OciRuntime>>,
     /// The active execs with an `exec_id`: shared by every connection of one agent (clones share it, like
     /// `SnapshotConfig::busy`), separate for each `simulated()`/`default()` instance.
     execs: Arc<ActiveExecs>,
     /// Set by the first `Shutdown` and never cleared: nothing new starts, and a second `Shutdown` does nothing. Shared
     /// by every connection of one agent, like `execs`.
     shutting_down: Arc<AtomicBool>,
+    /// The detached processes, the file watches' budget and the connections being served: all shared like `execs`.
+    procs: Arc<procs::ProcTable>,
+    watches: Arc<watch::WatchLimits>,
+    active_conns: Arc<AtomicUsize>,
+}
+
+/// Connections served at once (see the module docs).
+pub const MAX_ACTIVE_CONNS: usize = 128;
+
+/// How long a connection past [`MAX_ACTIVE_CONNS`] has to say what it is for.
+const OVER_CAP_WAIT: Duration = Duration::from_secs(2);
+
+/// How long a `Shutdown` waits for the file watches to end.
+const WATCH_END_WAIT: Duration = Duration::from_millis(500);
+
+/// One more in `n`, unless there are `most`.
+pub(crate) fn reserve(n: &AtomicUsize, most: usize) -> bool {
+    let fits = n.fetch_add(1, Ordering::SeqCst) < most;
+    if !fits {
+        n.fetch_sub(1, Ordering::SeqCst);
+    }
+    fits
+}
+
+/// One of the [`MAX_ACTIVE_CONNS`].
+struct ConnSlot(Arc<AtomicUsize>);
+
+impl ConnSlot {
+    fn take(n: &Arc<AtomicUsize>) -> Option<ConnSlot> {
+        reserve(n, MAX_ACTIVE_CONNS).then(|| ConnSlot(n.clone()))
+    }
+}
+
+impl Drop for ConnSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl AgentConfig {
@@ -115,8 +176,12 @@ impl AgentConfig {
             power_off: false,
             snapshot: snapshot::SnapshotConfig::simulated(root),
             env_file: None,
+            oci_runtime: None,
             execs: Arc::default(),
             shutting_down: Arc::default(),
+            procs: Arc::default(),
+            watches: Arc::default(),
+            active_conns: Arc::default(),
         }
     }
 }
@@ -128,8 +193,12 @@ impl Default for AgentConfig {
             power_off: true,
             snapshot: snapshot::SnapshotConfig::default(),
             env_file: Some(PathBuf::from("/etc/environment")),
+            oci_runtime: None,
             execs: Arc::default(),
             shutting_down: Arc::default(),
+            procs: Arc::default(),
+            watches: Arc::default(),
+            active_conns: Arc::default(),
         }
     }
 }
@@ -159,14 +228,34 @@ fn refuse_shutting_down(w: &Shared) {
 /// Serve one connection (any connected stream socket: vsock in the VM, a Unix socket in tests).
 pub fn serve_conn(stream: UnixStream, cfg: &AgentConfig) -> Result<(), ProtoError> {
     let mut reader = stream.try_clone()?;
+    let slot = ConnSlot::take(&cfg.active_conns);
+    if slot.is_none() {
+        stream.set_read_timeout(Some(OVER_CAP_WAIT))?;
+    }
     let w: Shared = Arc::new(Mutex::new(stream));
-    match read_msg(&mut reader) {
+    let first = read_msg(&mut reader);
+    if slot.is_none() {
+        if !matches!(&first, Ok(m) if passes_cap(m)) {
+            send_err(&w, "limit_exceeded", "too many concurrent agent connections");
+            return Ok(());
+        }
+        reader.set_read_timeout(None)?;
+    }
+    let _slot = slot.filter(|_| !matches!(first, Ok(Message::TcpConnect { .. })));
+    match first {
         Ok(Message::Ping) => send(&w, &Message::Pong),
         Ok(
             Message::ExecStart(_)
             | Message::SyncStart { .. }
             | Message::PrepareSnapshot { .. }
-            | Message::TcpConnect { .. },
+            | Message::TcpConnect { .. }
+            | Message::FsWriteStart(_)
+            | Message::FsMkdir(_)
+            | Message::FsMove(_)
+            | Message::FsRemove(_)
+            | Message::FsWatchStart(_)
+            | Message::ProcStart(_)
+            | Message::ProcStdin(_),
         ) if cfg.is_shutting_down() => {
             refuse_shutting_down(&w);
             Ok(())
@@ -194,9 +283,48 @@ pub fn serve_conn(stream: UnixStream, cfg: &AgentConfig) -> Result<(), ProtoErro
             let first = !cfg.shutting_down.swap(true, Ordering::SeqCst);
             let sent = send(&w, &Message::Pong);
             if first {
+                cfg.procs.kill_all();
+                let until = Instant::now() + WATCH_END_WAIT;
+                while cfg.watches.streams() > 0 && Instant::now() < until {
+                    thread::sleep(Duration::from_millis(10));
+                }
                 power_off(cfg);
             }
             sent
+        }
+        Ok(Message::FsStat(r)) => answer(&w, fs::stat(&r, cfg).map(Message::FsStatOk)),
+        Ok(Message::FsList(r)) => answer(&w, fs::list(&r, cfg).map(Message::FsListOk)),
+        Ok(Message::FsRead(r)) => stream_end(&w, fs::read(&r, &w, cfg)),
+        Ok(Message::FsWriteStart(r)) => {
+            fs::write(&r, &mut reader, &w, cfg);
+            Ok(())
+        }
+        Ok(Message::FsMkdir(r)) => answer(&w, fs::mkdir(&r, cfg).map(Message::FsStatOk)),
+        Ok(Message::FsMove(r)) => answer(&w, fs::rename(&r, cfg).map(Message::FsStatOk)),
+        Ok(Message::FsRemove(r)) => {
+            let done = fs::remove(&r, cfg).map(|(path, removed)| Message::FsRemoved { path, removed });
+            answer(&w, done)
+        }
+        Ok(Message::FsWatchStart(r)) => stream_end(&w, watch::watch(&r, &w, cfg)),
+        Ok(Message::ProcStart(r)) => answer(&w, procs::start(r, cfg).map(Message::ProcInfo)),
+        Ok(Message::ProcList { include_exited }) => {
+            let processes = procs::list(include_exited, cfg);
+            send(&w, &Message::ProcListOk { processes })
+        }
+        Ok(Message::ProcStatus { proc_id }) => {
+            answer(&w, procs::status(&proc_id, cfg).map(Message::ProcInfo))
+        }
+        Ok(Message::ProcAttach(r)) => stream_end(&w, procs::attach(&r, &reader, &w, cfg)),
+        Ok(Message::ProcStdin(r)) => {
+            let done = procs::stdin(&r, cfg).map(|(written, eof)| Message::ProcStdinOk { written, eof });
+            answer(&w, done)
+        }
+        Ok(Message::ProcSignal { proc_id, signal }) => {
+            answer(&w, procs::signal(&proc_id, signal, cfg).map(|()| Message::Pong))
+        }
+        Ok(Message::ProcDelete { proc_id, force }) => {
+            let done = procs::delete(&proc_id, force, cfg);
+            answer(&w, done.map(|killed| Message::ProcDeleted { proc_id, killed }))
         }
         Ok(other) => {
             send_err(&w, "bad_request", format!("unexpected first frame {other:?}"));
@@ -208,6 +336,39 @@ pub fn serve_conn(stream: UnixStream, cfg: &AgentConfig) -> Result<(), ProtoErro
             Err(e)
         }
     }
+}
+
+/// Whether a connection that opens with `m` is served even past [`MAX_ACTIVE_CONNS`].
+fn passes_cap(m: &Message) -> bool {
+    matches!(
+        m,
+        Message::Ping
+            | Message::Shutdown
+            | Message::TcpConnect { .. }
+            | Message::PrepareSnapshot { .. }
+            | Message::ExecSignal { .. }
+            | Message::ExecKill { .. }
+            | Message::ProcSignal { .. }
+            | Message::ProcDelete { .. }
+    )
+}
+
+fn answer(w: &Shared, r: fs::Res<Message>) -> Result<(), ProtoError> {
+    match r {
+        Ok(m) => send(w, &m),
+        Err(e) => {
+            send_err(w, e.code, e.message);
+            Ok(())
+        }
+    }
+}
+
+/// The end of a request that sent its own answers.
+fn stream_end(w: &Shared, r: fs::Res<Result<(), ProtoError>>) -> Result<(), ProtoError> {
+    r.unwrap_or_else(|e| {
+        send_err(w, e.code, e.message);
+        Ok(())
+    })
 }
 
 /// `ExecSignal`: out of band, on its own connection (see [`exec_ctl`]).
@@ -312,6 +473,63 @@ pub fn parse_env_file(body: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// `cmd` (not empty) with the environment and the directory every command in the guest gets, that directory, and the user
+/// it must drop to before it runs ([`oci_runtime::UserDrop::apply`], in the caller's `pre_exec`). Its stdio is still to be
+/// set. `term`: it runs on a terminal. `root`: one of the daemon's own, which takes nothing but the directory from an OCI
+/// image.
+fn guest_command(
+    cmd: &[String],
+    env: &BTreeMap<String, String>,
+    cwd: Option<&str>,
+    cfg: &AgentConfig,
+    term: bool,
+    root: bool,
+) -> (Command, PathBuf, Option<oci_runtime::UserDrop>) {
+    let not_oci = oci_runtime::OciRuntime::default();
+    let oci = cfg.oci_runtime.as_deref().unwrap_or(&not_oci);
+    // SAFETY: geteuid has no preconditions.
+    let is_root = unsafe { libc::geteuid() } == 0;
+    let drop_to = oci.drop_to().filter(|_| is_root && !root);
+    let cwd = match (cwd, oci.cwd()) {
+        (Some(c), _) => PathBuf::from(c),
+        (None, Some(d)) => d.to_path_buf(),
+        (None, None) if cfg.sync_root.is_dir() => cfg.sync_root.clone(),
+        (None, None) => PathBuf::from("/"),
+    };
+    let mut c = Command::new(&cmd[0]);
+    c.args(&cmd[1..])
+        .env_clear()
+        .env("PATH", BASE_PATH)
+        .env(
+            "HOME",
+            Some(oci.home.as_str())
+                .filter(|h| !root && !h.is_empty() && !h.contains('\0'))
+                .unwrap_or("/root"),
+        )
+        .env("LANG", "C.UTF-8");
+    // The daemon's own commands (`root`) want the agent's `PATH`, not whatever the image made of it.
+    if !root {
+        c.envs(oci.env_pairs().filter(|(k, _)| !(term && *k == "TERM")));
+    }
+    // M10: a terminal's `TERM` is the agent's default unless the request names one. The base's environment file
+    // describes the machine, not this terminal (a `TERM=dumb` or `linux` there is meant for pipes and the console), so
+    // it never overrides the default here; for an exec on pipes it still applies as before.
+    c.envs(
+        cfg.env_file
+            .as_deref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|b| parse_env_file(&b))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(k, _)| !(term && k == "TERM")),
+    );
+    if term {
+        c.env("TERM", pty::DEFAULT_TERM);
+    }
+    c.envs(env).current_dir(&cwd);
+    (c, cwd, drop_to)
+}
+
 /// Kill the exec's process group and reap its leader, then close its stdin, in that order (P2-1: closing stdin first
 /// would hand a reader a clean EOF on input that was cut short), and tell `ExecKill` waiters it is reaped. For a `pty`
 /// exec (`session`: its leader called `setsid`, so its pid is also the session id) everything else in that session
@@ -358,11 +576,6 @@ fn exec(e: ExecStart, mut reader: UnixStream, w: &Shared, cfg: &AgentConfig) -> 
         },
     };
     let reg = Arc::new(reg);
-    let cwd = match e.cwd.as_deref() {
-        Some(c) => PathBuf::from(c),
-        None if cfg.sync_root.is_dir() => cfg.sync_root.clone(),
-        None => PathBuf::from("/"),
-    };
     // A `pty` exec's terminal, opened (and sized) before anything runs. Its slave is the command's stdin, stdout and
     // stderr; the agent keeps the master.
     let pty_pair = if e.pty {
@@ -381,37 +594,21 @@ fn exec(e: ExecStart, mut reader: UnixStream, w: &Shared, cfg: &AgentConfig) -> 
     } else {
         None
     };
-    let mut cmd = Command::new(&e.cmd[0]);
-    cmd.args(&e.cmd[1..])
-        .env_clear()
-        .env("PATH", BASE_PATH)
-        .env("HOME", "/root")
-        .env("LANG", "C.UTF-8");
     let is_pty = pty_pair.is_some();
-    // M10: a terminal's `TERM` is the agent's default unless the request names one. The base's environment file
-    // describes the machine, not this terminal (a `TERM=dumb` or `linux` there is meant for pipes and the console), so
-    // it never overrides the default here; for an exec on pipes it still applies as before.
-    cmd.envs(
-        cfg.env_file
-            .as_deref()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .map(|b| parse_env_file(&b))
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|(k, _)| !(is_pty && k == "TERM")),
-    );
-    if is_pty {
-        cmd.env("TERM", pty::DEFAULT_TERM);
-    }
-    cmd.envs(&e.env).current_dir(&cwd);
+    let (mut cmd, _, drop_to) = guest_command(&e.cmd, &e.env, e.cwd.as_deref(), cfg, is_pty, e.root);
     let master = match pty_pair {
         None => {
             cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .process_group(0);
-            // SAFETY: the hook is async-signal-safe (see `reset_oom_score_adj`).
-            unsafe { cmd.pre_exec(reset_oom_score_adj) };
+            // SAFETY: the hook is async-signal-safe (see `reset_oom_score_adj` and `UserDrop::apply`).
+            unsafe {
+                cmd.pre_exec(move || {
+                    reset_oom_score_adj()?;
+                    drop_to.as_ref().map_or(Ok(()), |d| d.apply(true))
+                })
+            };
             None
         }
         Some(p) => {
@@ -420,12 +617,27 @@ fn exec(e: ExecStart, mut reader: UnixStream, w: &Shared, cfg: &AgentConfig) -> 
                 send_err(w, "resources", "the guest agent cannot set up the terminal (dup)");
                 return Ok(());
             };
+            if let Some(d) = &drop_to {
+                if let Err(err) = pty::give_to(&p.slave, d.uid, d.gid) {
+                    send_err(
+                        w,
+                        "resources",
+                        format!("the guest agent cannot hand the terminal to uid {}: {err}", d.uid),
+                    );
+                    return Ok(());
+                }
+            }
             // No `process_group(0)`: the hook's `setsid` makes the command a session (and group) leader itself.
             cmd.stdin(Stdio::from(p.slave))
                 .stdout(Stdio::from(s_out))
                 .stderr(Stdio::from(s_err));
-            // SAFETY: the hook is async-signal-safe (see `pty::child_setup`).
-            unsafe { cmd.pre_exec(pty::child_setup) };
+            // SAFETY: the hook is async-signal-safe (see `pty::child_setup` and `UserDrop::apply`).
+            unsafe {
+                cmd.pre_exec(move || {
+                    pty::child_setup()?;
+                    drop_to.as_ref().map_or(Ok(()), |d| d.apply(false))
+                })
+            };
             Some(p.master)
         }
     };
@@ -659,7 +871,7 @@ fn exec(e: ExecStart, mut reader: UnixStream, w: &Shared, cfg: &AgentConfig) -> 
 
     // The exit status, without reaping (the control thread reaps after the grace kill). ECHILD only when the control
     // thread has already reaped it (the host left mid-exec, or ExecKill, and the group was killed): report a SIGKILL.
-    let code = observe_exit(pgid).unwrap_or(128 + libc::SIGKILL);
+    let code = observe_exit(pgid).map_or(128 + libc::SIGKILL, |(code, _)| code);
     exited.store(true, Ordering::SeqCst);
     drop(child);
     // Background children that kept the pipes open must not hold the exit back for long.
@@ -695,8 +907,8 @@ where
 }
 
 /// `waitid(P_PID, pid, WEXITED | WNOWAIT)`: the exit code of `pid` (`128 + signal` when killed) once it has
-/// exited, leaving it unreaped. `None` when it is no longer our child (already reaped).
-fn observe_exit(pid: i32) -> Option<i32> {
+/// exited, and that signal, leaving it unreaped. `None` when it is no longer our child (already reaped).
+fn observe_exit(pid: i32) -> Option<(i32, Option<i32>)> {
     loop {
         // SAFETY: a zeroed siginfo_t is a valid out-parameter for waitid.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -713,8 +925,8 @@ fn observe_exit(pid: i32) -> Option<i32> {
             // SAFETY: waitid filled a SIGCHLD siginfo_t.
             let status = unsafe { info.si_status() };
             return Some(match info.si_code {
-                libc::CLD_EXITED => status,
-                _ => 128 + status,
+                libc::CLD_EXITED => (status, None),
+                _ => (128 + status, Some(status)),
             });
         }
         if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
@@ -892,6 +1104,8 @@ impl Write for ChunkWriter<'_> {
 fn write_tar(src: &Path, out: &mut ChunkWriter<'_>) -> io::Result<()> {
     let mut b = tar::Builder::new(out);
     b.follow_symlinks(false);
+    // Plain entries only: a file with holes is sent whole, which every reader understands (the daemon takes no other).
+    b.sparse(false);
     if src.is_dir() {
         b.append_dir_all(".", src)?;
     } else {
@@ -927,13 +1141,50 @@ fn sync(path: Option<&str>, w: &Shared, cfg: &AgentConfig) -> Result<(), ProtoEr
 
 #[cfg(test)]
 pub(crate) mod testutil {
+    use sbx_proto::{read_msg, write_msg, Message};
     use std::cell::Cell;
+    use std::os::unix::net::UnixStream;
     use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
 
     thread_local! {
         /// The name of a thread `spawn_thread` refuses to start when asked on this thread, as if the guest were out of
         /// threads (M10's failure paths).
         pub static REFUSE_THREAD: Cell<Option<&'static str>> = const { Cell::new(None) };
+    }
+
+    /// A connection to an agent with `cfg`.
+    pub fn connect(cfg: &crate::AgentConfig) -> UnixStream {
+        let (a, b) = UnixStream::pair().unwrap();
+        let cfg = cfg.clone();
+        std::thread::spawn(move || {
+            let _ = crate::serve_conn(b, &cfg);
+        });
+        a
+    }
+
+    /// One request on a connection of its own, and the first answer.
+    pub fn ask(cfg: &crate::AgentConfig, m: &Message) -> Message {
+        let mut c = connect(cfg);
+        write_msg(&mut c, m).unwrap();
+        read_msg(&mut c).unwrap()
+    }
+
+    /// The code of an `Error` answer.
+    pub fn code(m: &Message) -> &str {
+        match m {
+            Message::Error { code, .. } => code,
+            m => panic!("not an error: {m:?}"),
+        }
+    }
+
+    /// Polls `done` for up to 10 seconds.
+    pub fn eventually(what: &str, done: impl Fn() -> bool) {
+        let t = Instant::now();
+        while !done() {
+            assert!(t.elapsed() < Duration::from_secs(10), "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// The raised `oom_score_adj` this test process runs at (set once; raising needs no privilege).
@@ -957,6 +1208,13 @@ pub(crate) mod testutil {
 }
 
 #[cfg(test)]
+mod tests_fs;
+#[cfg(test)]
+mod tests_procs;
+#[cfg(test)]
+mod tests_watch;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::stdin_feed::STDIN_QUEUE_BYTES;
@@ -973,6 +1231,173 @@ mod tests {
 
     fn cfg(root: &Path) -> AgentConfig {
         AgentConfig::simulated(root)
+    }
+
+    /// An agent of a base built from an image that says `rt`.
+    fn oci_cfg(root: &Path, rt: &oci_runtime::OciRuntime) -> AgentConfig {
+        AgentConfig {
+            oci_runtime: Some(Arc::new(rt.clone())),
+            ..cfg(root)
+        }
+    }
+
+    /// The output of `sh -c script`, run as `e` asks otherwise.
+    fn sh(cfg: &AgentConfig, script: &str, e: ExecStart) -> String {
+        let mut c = start(cfg.clone());
+        let e = ExecStart {
+            cmd: ["/bin/sh", "-c", script].map(String::from).to_vec(),
+            ..e
+        };
+        write_msg(&mut c, &Message::ExecStart(e)).unwrap();
+        let mut out = vec![];
+        loop {
+            match read_msg(&mut c).unwrap() {
+                Message::Stdout(b) | Message::Stderr(b) => out.extend(b),
+                Message::ExecExit { .. } => break,
+                m => panic!("unexpected {m:?}"),
+            }
+        }
+        String::from_utf8_lossy(&out).replace('\r', "").trim().to_string()
+    }
+
+    #[test]
+    fn an_oci_base_gives_its_environment_and_directory() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("app");
+        std::fs::create_dir(&app).unwrap();
+        let rt = oci_runtime::OciRuntime {
+            schema_version: 1,
+            env: [
+                "PATH=/opt/x:/usr/bin:/bin",
+                "PYTHON_VERSION=3.13.1",
+                "TERM=dumb",
+                "WHO=image",
+                "bad",
+            ]
+            .map(String::from)
+            .to_vec(),
+            working_dir: app.to_str().unwrap().into(),
+            home: "/home/app".into(),
+            ..Default::default()
+        };
+        let env_file = d.path().join("environment");
+        std::fs::write(&env_file, "PATH=/never\nMACHINE=1\nPYTHON_VERSION=file\n").unwrap();
+        let mut cfg = oci_cfg(d.path(), &rt);
+        cfg.env_file = Some(env_file);
+        let show = "echo $PATH $HOME $PYTHON_VERSION $MACHINE $WHO $TERM; pwd";
+        assert_eq!(
+            sh(&cfg, show, ExecStart::default()),
+            format!(
+                "/opt/x:/usr/bin:/bin /home/app file 1 image dumb\n{}",
+                app.display()
+            )
+        );
+        // The caller wins; a terminal's TERM is never the image's.
+        let env = BTreeMap::from([("WHO".into(), "caller".into()), ("PATH".into(), "/bin".into())]);
+        let e = ExecStart {
+            env,
+            cwd: Some("/".into()),
+            pty: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            sh(&cfg, show, e),
+            "/bin /home/app file 1 caller xterm-256color\n/"
+        );
+        // The daemon's own commands get the agent's defaults.
+        let e = ExecStart {
+            root: true,
+            cwd: Some("/".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            sh(&cfg, "echo $PATH $HOME $WHO.", e),
+            format!("{BASE_PATH} /root .")
+        );
+        // A working directory that is gone falls back.
+        std::fs::remove_dir(&app).unwrap();
+        let root = d.path().canonicalize().unwrap();
+        assert_eq!(sh(&cfg, "pwd -P", ExecStart::default()), root.to_str().unwrap());
+    }
+
+    /// Nothing in the guest's own tree is asked who a command runs as.
+    #[test]
+    fn the_guests_own_disk_never_says_who_runs() {
+        assert!(
+            AgentConfig::default().oci_runtime.is_none(),
+            "no path is read by default"
+        );
+        let d = tempfile::tempdir().unwrap();
+        let rt = oci_runtime::OciRuntime {
+            schema_version: 1,
+            env: vec!["WHO=image".into()],
+            home: "/home/app".into(),
+            ..Default::default()
+        };
+        let cfg = oci_cfg(d.path(), &rt);
+        let etc = d.path().join("etc/home-sandbox");
+        std::fs::create_dir_all(&etc).unwrap();
+        let p = etc.join("oci-runtime.json");
+        for forged in [
+            &b"{"[..],
+            br#"{"schema_version":1,"source_ref":"","source_digest":"","platform":"","home":"/x"}"#,
+        ] {
+            std::fs::write(&p, forged).unwrap();
+            assert_eq!(
+                sh(&cfg, "echo $WHO $HOME", ExecStart::default()),
+                "image /home/app"
+            );
+        }
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(
+            sh(&cfg, "echo $WHO $HOME", ExecStart::default()),
+            "image /home/app"
+        );
+    }
+
+    /// Needs root: a command of an image with a `User` runs as that user for good.
+    #[test]
+    fn an_oci_base_drops_to_its_user() {
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("not root: skipped");
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let rt = oci_runtime::OciRuntime {
+            schema_version: 1,
+            uid: 65532,
+            gid: 65531,
+            supplementary_gids: vec![65531, 70],
+            working_dir: "/".into(),
+            ..Default::default()
+        };
+        let cfg = oci_cfg(d.path(), &rt);
+        let ids = "grep -E '^(Uid|Gid|Groups|CapEff):' /proc/self/status | tr -s '\\t ' ' '";
+        let want = format!(
+            "Uid: 65532 65532 65532 65532\nGid: 65531 65531 65531 65531\nGroups: 70 65531 \nCapEff: {}",
+            "0".repeat(16)
+        );
+        assert_eq!(sh(&cfg, ids, ExecStart::default()), want);
+        // Its own pipes and its own terminal open by name.
+        assert_eq!(sh(&cfg, "echo hi >/dev/stdout", ExecStart::default()), "hi");
+        let pty = || ExecStart {
+            pty: true,
+            ..Default::default()
+        };
+        assert_eq!(sh(&cfg, ids, pty()), want);
+        let tty = "echo hi >/dev/tty; stat -c '%u %g %a' \"$(readlink /proc/self/fd/0)\"";
+        assert_eq!(sh(&cfg, tty, pty()), "hi\n65532 65531 620");
+        // The daemon's own commands stay root.
+        let e = ExecStart {
+            root: true,
+            ..Default::default()
+        };
+        assert_eq!(sh(&cfg, "id -u", e), "0");
+        // An id that cannot be taken fails the exec; it never runs as root.
+        let bad = oci_runtime::OciRuntime { uid: u32::MAX, ..rt };
+        let out = sh(&oci_cfg(d.path(), &bad), "id -u", ExecStart::default());
+        assert!(out.contains("Invalid argument") && !out.ends_with('0'), "{out}");
     }
 
     fn run(c: &mut UnixStream, cmd: &[&str], stdin: &[u8]) -> (Vec<u8>, Vec<u8>, i32) {
@@ -1062,6 +1487,27 @@ mod tests {
             Message::PrepareSnapshot { freeze: true },
             Message::PrepareSnapshot { freeze: false },
             Message::TcpConnect { port: 1 },
+            Message::FsWriteStart(sbx_proto::FsWriteStart {
+                path: "started".into(),
+                ..Default::default()
+            }),
+            Message::FsMkdir(sbx_proto::FsMkdirReq {
+                path: "started".into(),
+                ..Default::default()
+            }),
+            Message::FsMove(Default::default()),
+            Message::FsRemove(Default::default()),
+            Message::FsWatchStart(Default::default()),
+            Message::ProcStart(sbx_proto::ProcStart {
+                proc_id: "p".into(),
+                cmd: vec!["touch".into(), marker.to_string_lossy().into_owned()],
+                ..Default::default()
+            }),
+            Message::ProcStdin(sbx_proto::ProcStdin {
+                proc_id: "p".into(),
+                eof: true,
+                data: vec![],
+            }),
         ] {
             match ask(&m) {
                 Message::Error { code, .. } => assert_eq!(code, "shutting_down", "{m:?}"),
@@ -1073,6 +1519,42 @@ mod tests {
         assert_eq!(ask(&Message::Ping), Message::Pong);
         // Another agent (its own config) is not affected.
         assert!(!AgentConfig::simulated(d.path()).is_shutting_down());
+    }
+
+    /// Past the cap a connection is refused, except for what must always get through; tunnels take no place.
+    #[test]
+    fn connections_are_capped_but_control_always_gets_through() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = cfg(d.path());
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let mut tunnel = start(cfg.clone());
+        write_msg(&mut tunnel, &Message::TcpConnect { port }).unwrap();
+        assert_eq!(read_msg(&mut tunnel).unwrap(), Message::TcpConnected);
+        let active = || cfg.active_conns.load(Ordering::SeqCst);
+        testutil::eventually("the tunnel still counts", || active() == 0);
+
+        let held: Vec<UnixStream> = (0..MAX_ACTIVE_CONNS).map(|_| start(cfg.clone())).collect();
+        testutil::eventually("not all are served", || active() == MAX_ACTIVE_CONNS);
+        let stat = Message::FsStat(sbx_proto::FsStatReq::default());
+        for m in [&stat, &Message::ProcList { include_exited: true }] {
+            assert_eq!(testutil::code(&testutil::ask(&cfg, m)), "limit_exceeded");
+        }
+        assert_eq!(testutil::ask(&cfg, &Message::Ping), Message::Pong);
+        assert_eq!(
+            testutil::ask(&cfg, &Message::TcpConnect { port }),
+            Message::TcpConnected
+        );
+        let kill = Message::ExecKill { id: "ex_0".into() };
+        assert_eq!(testutil::code(&testutil::ask(&cfg, &kill)), "not_found");
+        let prepare = Message::PrepareSnapshot { freeze: false };
+        assert!(matches!(
+            testutil::ask(&cfg, &prepare),
+            Message::PrepareSnapshotDone(_)
+        ));
+        drop(held);
+        testutil::eventually("places are not given back", || active() == 0);
+        assert!(matches!(testutil::ask(&cfg, &stat), Message::FsStatOk(_)));
     }
 
     #[test]
@@ -1650,8 +2132,13 @@ mod tests {
         (h, sent)
     }
 
-    /// Wait until the guest stops taking stdin (the host's writes stall); the bytes it took.
+    /// Wait until the guest stops taking stdin (the host's writes stall); the bytes it took. It always takes a whole
+    /// queue of them, so a pause before that is a busy machine and not yet the stall.
     fn wait_stalled(sent: &std::sync::atomic::AtomicUsize) -> usize {
+        let t = std::time::Instant::now();
+        while sent.load(Ordering::SeqCst) < STDIN_QUEUE_BYTES && t.elapsed() < Duration::from_secs(20) {
+            thread::sleep(Duration::from_millis(10));
+        }
         let mut last = usize::MAX;
         loop {
             thread::sleep(Duration::from_millis(300));
@@ -1959,6 +2446,9 @@ mod tests {
         std::fs::create_dir_all(d.path().join("src/sub")).unwrap();
         std::fs::write(d.path().join("src/sub/a.txt"), b"hello").unwrap();
         std::os::unix::fs::symlink("/etc/passwd", d.path().join("src/link")).unwrap();
+        // A file with a hole goes out as a plain one, whole.
+        let holed = std::fs::File::create(d.path().join("src/holed")).unwrap();
+        std::os::unix::fs::FileExt::write_all_at(&holed, b"end", 1 << 20).unwrap();
         let mut c = start(cfg(d.path()));
         write_msg(
             &mut c,
@@ -1988,6 +2478,10 @@ mod tests {
             }
             if p.ends_with("link") {
                 assert!(e.header().entry_type().is_symlink());
+            }
+            if p.ends_with("holed") {
+                assert!(e.header().entry_type().is_file(), "{:?}", e.header().entry_type());
+                assert_eq!(e.header().entry_size().unwrap(), (1 << 20) + 3);
             }
             seen.push(p);
         }

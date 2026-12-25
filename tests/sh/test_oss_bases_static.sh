@@ -39,7 +39,13 @@ for p in "$B"/oss-*.packages; do
   bad=$(grep -v '^#' "$p" | grep -vxE '[a-z0-9][a-z0-9.+-]+' || true)
   assert_eq "$bad" "" "$(basename "$p"): one package name per line"
 done
-for k in curl wget git jq ripgrep fd-find tini zstd; do assert_match "$(cat "$B/oss-base.packages")" "^$k\$" "base package $k"; done
+for k in curl wget git jq ripgrep fd-find tini zstd erofs-utils; do assert_match "$(cat "$B/oss-base.packages")" "^$k\$" "base package $k"; done
+# A base must be able to build others from OCI images (`sbx-guest-agent build-oci`: curl, mkfs.erofs, fsck.erofs).
+if [ -f "$B/common.Dockerfile" ]; then   # the site tree's own bases, where they exist
+  assert_match "$(grep -v '^#' "$B/common.Dockerfile")" '(^| )erofs-utils( |$)' "common.Dockerfile: erofs-utils"
+fi
+assert_match "$(cat "$S")" '^has .* mkfs\.erofs fsck\.erofs ' "build-oss-bases.sh verifies mkfs.erofs and fsck.erofs"
+assert_contains "$(cat "$S")" 'mkfs.erofs --help 2>&1 | grep -wE "zstd|lz4hc"' "... and probes a compressor the builder can use"
 for k in docker-ce containerd.io docker-compose-plugin docker-buildx-plugin; do assert_match "$(cat "$B/oss-docker.packages")" "^$k\$" "docker package $k"; done
 
 echo "-- pins single-sourced"

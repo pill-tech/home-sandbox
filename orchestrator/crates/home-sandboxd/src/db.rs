@@ -2,11 +2,14 @@
 //! the column is non-NULL; unique partial indexes make a double lease impossible even under a bug.
 
 use crate::admission::HostState;
+use crate::auth::ScopedToken;
 use crate::config::Config;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use std::collections::{BTreeMap, HashSet};
 use std::net::Ipv4Addr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::OnceLock;
 
 pub const ACTIVE: &[&str] = &["starting", "running", "stopping"];
 /// States whose row still owns an upper disk: the live ones (it may grow up to `disk_gib`) and `stopped` (dormant:
@@ -59,6 +62,9 @@ pub struct Row {
     pub name: Option<String>,
     /// OSS Phase 2: free-form labels, stored as a canonical JSON object (`{}` when empty).
     pub labels: BTreeMap<String, String>,
+    /// What an isolation pass must scrub on this sandbox's disk for bases it was on before the present one
+    /// ([`crate::base_build::carried_from_row`]); empty: nothing.
+    pub scrub_targets: String,
 }
 
 impl Row {
@@ -81,7 +87,8 @@ pub fn now() -> i64 {
 
 const COLS: &str =
     "id, thread, project, image, state, vcpu, mem_mib, disk_gib, ip, cid, tap, pid, created_at, started_at, error, base, \
-     base_sha256, ttl_s, inbound, isolated, expired_at, upper_alloc_bytes, persistent, needs_fsck, name, labels";
+     base_sha256, ttl_s, inbound, isolated, expired_at, upper_alloc_bytes, persistent, needs_fsck, name, labels, \
+     scrub_targets";
 
 /// The inbound modes a sandbox may have (`home-only` is the default).
 pub const INBOUND_MODES: &[&str] = &["home-only", "open", "closed"];
@@ -115,6 +122,7 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
         needs_fsck: r.get::<_, i64>(23)? != 0,
         name: r.get(24)?,
         labels: labels_from_sql(&r.get::<_, String>(25)?),
+        scrub_targets: r.get(26)?,
     })
 }
 
@@ -151,7 +159,11 @@ fn e_named(err: rusqlite::Error) -> String {
 /// OSS Phase 2: `GET /v1/sandboxes` filters ([`Db::list_filtered`]); every `None` / empty one matches everything.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ListFilter {
+    /// This sandbox only (a token bound to one).
+    pub id: Option<String>,
     pub state: Option<String>,
+    /// Any of these states.
+    pub states: Vec<String>,
     pub persistent: Option<bool>,
     /// The EROFS base (`COALESCE(base, image)`).
     pub base: Option<String>,
@@ -171,6 +183,20 @@ pub struct Counts {
     pub ephemeral: u32,
 }
 
+/// Every non-destroyed sandbox, counted for `GET /metrics`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StateCounts {
+    pub starting: u64,
+    pub running: u64,
+    pub stopping: u64,
+    pub stopped: u64,
+    pub failed: u64,
+    pub persistent: u64,
+    pub ephemeral: u64,
+    /// `isolated` ones that are `starting`, `running` or `stopping`.
+    pub isolated_active: u64,
+}
+
 /// OSS Phase 2: `PATCH /v1/sandboxes/{id}`'s new values, all of them (the manager merged the request into the row).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Meta {
@@ -181,6 +207,88 @@ pub struct Meta {
 }
 
 type R<T> = Result<T, String>;
+
+/// How long a statement waits for another process's lock on the state DB.
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+const TOKEN_COLS: &str =
+    "id, name, scopes, sandbox_id, label_selector, created_at, expires_at, revoked_at, last_used_at";
+
+/// An `api_tokens` row's [`TOKEN_COLS`]. A cell that does not read back exactly fails the row: a scope list or a
+/// selector that was dropped or guessed at would widen what the token may do.
+fn token_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScopedToken> {
+    let corrupt = |col: usize, what: &str| {
+        rusqlite::Error::FromSqlConversionFailure(
+            col,
+            rusqlite::types::Type::Text,
+            format!("corrupt {what}").into(),
+        )
+    };
+    let scopes = serde_json::from_str::<Vec<String>>(&r.get::<_, String>(2)?)
+        .ok()
+        .and_then(|v| crate::auth::canonical_scopes(&v).ok())
+        .ok_or_else(|| corrupt(2, "scopes"))?;
+    let label_selector = r
+        .get::<_, Option<String>>(4)?
+        .map(|s| {
+            serde_json::from_str::<BTreeMap<String, String>>(&s)
+                .ok()
+                .filter(|m| !m.is_empty())
+                .ok_or_else(|| corrupt(4, "label_selector"))
+        })
+        .transpose()?;
+    Ok(ScopedToken {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        scopes,
+        sandbox_id: r.get(3)?,
+        label_selector,
+        created_at: r.get(5)?,
+        expires_at: r.get(6)?,
+        revoked_at: r.get(7)?,
+        last_used_at: r.get(8)?,
+    })
+}
+
+/// The clauses of `f` (each `" AND ..."`) appended to `sql`, their values to `args`.
+fn filter_sql(f: &ListFilter, sql: &mut String, args: &mut Vec<rusqlite::types::Value>) {
+    use rusqlite::types::Value as V;
+    let mut arg = |clause: &str, v: V| {
+        args.push(v);
+        sql.push_str(&clause.replace('?', &format!("?{}", args.len())));
+    };
+    if let Some(i) = &f.id {
+        arg(" AND id = ?", V::Text(i.clone()));
+    }
+    if let Some(s) = &f.state {
+        arg(" AND state = ?", V::Text(s.clone()));
+    }
+    if !f.states.is_empty() {
+        arg(
+            " AND state IN (SELECT value FROM json_each(?))",
+            V::Text(serde_json::json!(f.states).to_string()),
+        );
+    }
+    if let Some(p) = f.persistent {
+        arg(" AND persistent = ?", V::Integer(i64::from(p)));
+    }
+    if let Some(b) = &f.base {
+        arg(" AND COALESCE(base, image) = ?", V::Text(b.clone()));
+    }
+    if let Some(n) = &f.name {
+        arg(" AND name = ?", V::Text(n.clone()));
+    }
+    for (k, v) in &f.labels {
+        arg(
+            " AND EXISTS (SELECT 1 FROM json_each(sandboxes.labels) WHERE json_each.key = ?",
+            V::Text(k.clone()),
+        );
+        arg(
+            " AND json_each.type = 'text' AND json_each.value = ?)",
+            V::Text(v.clone()),
+        );
+    }
+}
 
 /// `(id, disk_gib, state, upper_alloc_bytes)` of a row that holds an upper disk ([`Db::disk_holders`]).
 pub type HolderRow = (String, u32, String, Option<u64>);
@@ -199,6 +307,100 @@ fn e(err: rusqlite::Error) -> String {
     format!("state db: {err}")
 }
 
+/// How stale `last_used_at` may get before a use is written: at most one write a minute per token.
+const TOKEN_USE_EVERY_S: u64 = 60;
+
+/// Uses waiting to be written; more are dropped (the next one is as good).
+const TOKEN_USE_QUEUE: usize = 256;
+
+/// Records when scoped tokens were last used, best effort, without ever holding a request: a use is handed over with a
+/// `try_send`, and one thread writes it through a connection of its own. So neither a lock another process holds nor a
+/// slow disk is waited for under the daemon's [`Db`] mutex, whose busy timeout nothing changes.
+pub struct TokenUses {
+    path: Option<PathBuf>,
+    /// The writer, started by the first use; it ends with this struct. `None`: it could not be started.
+    tx: OnceLock<Option<SyncSender<(String, i64)>>>,
+}
+
+impl TokenUses {
+    /// `path`: the state DB's file (`None`: nothing is recorded).
+    pub fn new(path: Option<PathBuf>) -> TokenUses {
+        TokenUses {
+            path,
+            tx: OnceLock::new(),
+        }
+    }
+
+    /// `t` was used at `at`: written unless its last recorded use is less than [`TOKEN_USE_EVERY_S`] away.
+    pub fn record(&self, t: &ScopedToken, at: i64) {
+        if t.last_used_at
+            .is_some_and(|last| last.abs_diff(at) < TOKEN_USE_EVERY_S)
+        {
+            return;
+        }
+        let tx = self.tx.get_or_init(|| {
+            let path = self.path.clone()?;
+            let (tx, rx) = sync_channel(TOKEN_USE_QUEUE);
+            std::thread::Builder::new()
+                .name("token-uses".into())
+                .spawn(move || write_token_uses(&path, &rx))
+                .map_err(|err| eprintln!("home-sandboxd: token uses are not recorded: {err}"))
+                .ok()?;
+            Some(tx)
+        });
+        if let Some(tx) = tx {
+            let _ = tx.try_send((t.id.clone(), at));
+        }
+    }
+}
+
+/// The writer of [`TokenUses`]: what is queued goes in one transaction, the latest use of each token.
+fn write_token_uses(path: &Path, rx: &Receiver<(String, i64)>) {
+    let mut conn = None;
+    while let Ok(first) = rx.recv() {
+        let mut uses = BTreeMap::from([first]);
+        uses.extend(rx.try_iter().take(TOKEN_USE_QUEUE));
+        let written = match conn.take().map_or_else(|| open_for_token_uses(path), Ok) {
+            Ok(mut c) => {
+                let r = set_last_used(&mut c, &uses);
+                conn = Some(c);
+                r
+            }
+            Err(err) => Err(err),
+        };
+        if let Err(err) = written {
+            eprintln!(
+                "home-sandboxd: last use of {} API tokens not recorded: {err}",
+                uses.len()
+            );
+        }
+    }
+}
+
+/// An existing state DB, for [`write_token_uses`] alone. It never checkpoints the WAL (the daemon's own connection
+/// does), so it holds the write lock only for its few rows.
+fn open_for_token_uses(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "wal_autocheckpoint", 0)?;
+    Ok(conn)
+}
+
+fn set_last_used(conn: &mut Connection, uses: &BTreeMap<String, i64>) -> rusqlite::Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for (id, at) in uses {
+        tx.execute(
+            "UPDATE api_tokens SET last_used_at = ?2 WHERE id = ?1",
+            params![id, at],
+        )?;
+    }
+    tx.commit()
+}
+
 impl Db {
     pub fn open(path: &Path) -> R<Db> {
         if let Some(dir) = path.parent() {
@@ -208,6 +410,11 @@ impl Db {
         Db::init(conn)
     }
 
+    /// The file it is in; `None` in memory.
+    pub fn path(&self) -> Option<PathBuf> {
+        self.conn.path().filter(|p| !p.is_empty()).map(PathBuf::from)
+    }
+
     pub fn open_memory() -> R<Db> {
         Db::init(Connection::open_in_memory().map_err(e)?)
     }
@@ -215,7 +422,7 @@ impl Db {
     fn init(conn: Connection) -> R<Db> {
         conn.pragma_update(None, "journal_mode", "WAL").map_err(e)?;
         conn.pragma_update(None, "synchronous", "NORMAL").map_err(e)?;
-        conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(e)?;
+        conn.busy_timeout(BUSY_TIMEOUT).map_err(e)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS sandboxes (
                 id TEXT PRIMARY KEY,
@@ -296,6 +503,11 @@ impl Db {
                 "labels",
                 "ALTER TABLE sandboxes ADD COLUMN labels TEXT NOT NULL DEFAULT '{}'",
             ),
+            // A row from before it was never on a base built from an image.
+            (
+                "scrub_targets",
+                "ALTER TABLE sandboxes ADD COLUMN scrub_targets TEXT NOT NULL DEFAULT ''",
+            ),
         ] {
             let has: bool = conn
                 .prepare("SELECT 1 FROM pragma_table_info('sandboxes') WHERE name = ?1")
@@ -312,6 +524,23 @@ impl Db {
                ON sandboxes(name) WHERE name IS NOT NULL AND state != 'destroyed';
              CREATE INDEX IF NOT EXISTS sandboxes_persistent_base
                ON sandboxes(base_sha256) WHERE persistent = 1 AND state != 'destroyed';",
+        )
+        .map_err(e)?;
+        // Scoped API tokens (see `crate::auth`): `digest` is all that is kept of the token itself.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS api_tokens (
+                id             TEXT PRIMARY KEY,
+                name           TEXT NOT NULL,
+                digest         BLOB NOT NULL,
+                scopes         TEXT NOT NULL,
+                sandbox_id     TEXT,
+                label_selector TEXT,
+                created_at     INTEGER NOT NULL,
+                expires_at     INTEGER,
+                revoked_at     INTEGER,
+                last_used_at   INTEGER
+             );
+             CREATE INDEX IF NOT EXISTS api_tokens_active ON api_tokens(revoked_at, expires_at);",
         )
         .map_err(e)?;
         Ok(Db { conn })
@@ -407,15 +636,17 @@ impl Db {
 
     /// Phase 5d eviction: a `stopped` row becomes `destroyed` and expired (a later `resume` is `snapshot_expired`) in
     /// one statement, leases dropped. `false` when the row is not `stopped` (nothing changed). OSS Phase 2: never a
-    /// `persistent` row (`false`), whatever the caller planned.
-    pub fn expire_and_destroy(&self, id: &str) -> R<bool> {
+    /// `persistent` row (`false`), whatever the caller planned. With `error`, the row says why in the same statement;
+    /// without, it keeps the error it has.
+    pub fn expire_and_destroy(&self, id: &str, error: Option<&str>) -> R<bool> {
         let n = self
             .conn
             .execute(
                 "UPDATE sandboxes SET state = 'destroyed', ip = NULL, cid = NULL, tap = NULL, pid = NULL,
-                 upper_alloc_bytes = NULL, expired_at = COALESCE(expired_at, ?2), updated_at = ?2
+                 upper_alloc_bytes = NULL, expired_at = COALESCE(expired_at, ?2), error = COALESCE(?3, error),
+                 updated_at = ?2
                  WHERE id = ?1 AND state = 'stopped' AND persistent = 0",
-                params![id, now()],
+                params![id, now(), error],
             )
             .map_err(e)?;
         Ok(n == 1)
@@ -486,7 +717,7 @@ impl Db {
     pub fn insert(&self, r: &Row) -> R<()> {
         self.conn
             .execute(
-                &format!("INSERT INTO sandboxes ({COLS}, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)"),
+                &format!("INSERT INTO sandboxes ({COLS}, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28)"),
                 params![
                     r.id,
                     r.thread,
@@ -514,6 +745,7 @@ impl Db {
                     i64::from(r.needs_fsck),
                     r.name,
                     labels_to_sql(&r.labels),
+                    r.scrub_targets,
                     now()
                 ],
             )
@@ -605,6 +837,22 @@ impl Db {
         Ok(())
     }
 
+    /// What the disk this `starting` sandbox is about to get carries. `false` when it is no longer `starting`.
+    pub fn set_scrub_targets(&self, id: &str, targets: &str) -> R<bool> {
+        let n = self
+            .conn
+            .execute(
+                "UPDATE sandboxes SET scrub_targets = ?2 WHERE id = ?1 AND state = 'starting'",
+                params![id, targets],
+            )
+            .map_err(e)?;
+        Ok(n == 1)
+    }
+
+    /// Tests: set a row's error on its own. Never in the daemon: a final state and its reason go in one statement
+    /// ([`Self::release_with_alloc`], [`Self::release_dormant`], [`Self::expire_and_destroy`]), or a reader (or a
+    /// crash) in between sees the state without the reason.
+    #[cfg(test)]
     pub fn set_error(&self, id: &str, msg: &str) -> R<()> {
         self.conn
             .execute(
@@ -666,19 +914,25 @@ impl Db {
     }
 
     /// Drop every lease (IP, CID, TAP, PID) and set the final state; the upper is not measured (`upper_alloc_bytes`
-    /// cleared).
-    pub fn release(&self, id: &str, state: &str) -> R<()> {
-        self.release_with_alloc(id, state, None)
+    /// cleared). `error` as for [`Self::release_with_alloc`].
+    pub fn release(&self, id: &str, state: &str, error: Option<&str>) -> R<()> {
+        self.release_with_alloc(id, state, None, error)
     }
 
     /// Phase 5g: [`Self::release`], recording in the same statement what the row's now dormant upper allocates
-    /// (`None`: no kept upper, or unmeasured).
-    pub fn release_with_alloc(&self, id: &str, state: &str, alloc: Option<u64>) -> R<()> {
+    /// (`None`: no kept upper, or unmeasured) and why it ended (`error`; `None` keeps the error it has).
+    pub fn release_with_alloc(
+        &self,
+        id: &str,
+        state: &str,
+        alloc: Option<u64>,
+        error: Option<&str>,
+    ) -> R<()> {
         self.conn
             .execute(
                 "UPDATE sandboxes SET ip = NULL, cid = NULL, tap = NULL, pid = NULL, state = ?2, updated_at = ?3,
-                 upper_alloc_bytes = ?4 WHERE id = ?1",
-                params![id, state, now(), alloc_to_sql(alloc)],
+                 upper_alloc_bytes = ?4, error = COALESCE(?5, error) WHERE id = ?1",
+                params![id, state, now(), alloc_to_sql(alloc), error],
             )
             .map_err(e)?;
         Ok(())
@@ -730,60 +984,162 @@ impl Db {
         use rusqlite::types::Value as V;
         let mut sql = format!("SELECT {COLS} FROM sandboxes WHERE state != 'destroyed' AND id > ?1");
         let mut args: Vec<V> = vec![V::Text(cursor.unwrap_or("").to_string())];
-        let mut arg = |sql: &mut String, clause: &str, v: V| {
-            args.push(v);
-            sql.push_str(&clause.replace('?', &format!("?{}", args.len())));
-        };
-        if let Some(s) = &f.state {
-            arg(&mut sql, " AND state = ?", V::Text(s.clone()));
-        }
-        if let Some(p) = f.persistent {
-            arg(&mut sql, " AND persistent = ?", V::Integer(i64::from(p)));
-        }
-        if let Some(b) = &f.base {
-            arg(&mut sql, " AND COALESCE(base, image) = ?", V::Text(b.clone()));
-        }
-        if let Some(n) = &f.name {
-            arg(&mut sql, " AND name = ?", V::Text(n.clone()));
-        }
-        for (k, v) in &f.labels {
-            arg(
-                &mut sql,
-                " AND EXISTS (SELECT 1 FROM json_each(sandboxes.labels) WHERE json_each.key = ?",
-                V::Text(k.clone()),
-            );
-            arg(
-                &mut sql,
-                " AND json_each.type = 'text' AND json_each.value = ?)",
-                V::Text(v.clone()),
-            );
-        }
-        arg(&mut sql, " ORDER BY id LIMIT ?", V::Integer(i64::from(limit)));
+        filter_sql(f, &mut sql, &mut args);
+        args.push(V::Integer(i64::from(limit)));
+        sql.push_str(&format!(" ORDER BY id LIMIT ?{}", args.len()));
         let mut st = self.conn.prepare(&sql).map_err(e)?;
         let it = st.query_map(rusqlite::params_from_iter(args), row).map_err(e)?;
         it.collect::<rusqlite::Result<Vec<_>>>().map_err(e)
     }
 
-    /// `GET /v1/sandboxes/count`.
-    pub fn counts(&self) -> R<Counts> {
+    /// Every non-destroyed sandbox `f` matches, by id: no page, so none is missed.
+    pub fn list_all_filtered(&self, f: &ListFilter) -> R<Vec<Row>> {
+        let mut sql = format!("SELECT {COLS} FROM sandboxes WHERE state != 'destroyed'");
+        let mut args = Vec::new();
+        filter_sql(f, &mut sql, &mut args);
+        sql.push_str(" ORDER BY id");
+        let mut st = self.conn.prepare(&sql).map_err(e)?;
+        let it = st.query_map(rusqlite::params_from_iter(args), row).map_err(e)?;
+        it.collect::<rusqlite::Result<Vec<_>>>().map_err(e)
+    }
+
+    /// The sandbox gauges of `GET /metrics`, in one statement.
+    pub fn metrics_counts(&self) -> R<StateCounts> {
         self.conn
             .query_row(
-                "SELECT COALESCE(SUM(state IN ('starting','running','stopping')), 0),
+                "SELECT COALESCE(SUM(state = 'starting'), 0),
+                        COALESCE(SUM(state = 'running'), 0),
+                        COALESCE(SUM(state = 'stopping'), 0),
                         COALESCE(SUM(state = 'stopped'), 0),
+                        COALESCE(SUM(state = 'failed'), 0),
                         COALESCE(SUM(persistent != 0), 0),
-                        COALESCE(SUM(persistent = 0), 0)
+                        COALESCE(SUM(persistent = 0), 0),
+                        COALESCE(SUM(isolated != 0 AND state IN ('starting','running','stopping')), 0)
                  FROM sandboxes WHERE state != 'destroyed'",
                 [],
                 |r| {
-                    Ok(Counts {
-                        active: r.get(0)?,
-                        stopped: r.get(1)?,
-                        persistent: r.get(2)?,
-                        ephemeral: r.get(3)?,
+                    let n = |i: usize| r.get::<_, i64>(i).map(|n| n.max(0) as u64);
+                    Ok(StateCounts {
+                        starting: n(0)?,
+                        running: n(1)?,
+                        stopping: n(2)?,
+                        stopped: n(3)?,
+                        failed: n(4)?,
+                        persistent: n(5)?,
+                        ephemeral: n(6)?,
+                        isolated_active: n(7)?,
                     })
                 },
             )
             .map_err(e)
+    }
+
+    /// `GET /v1/sandboxes/count`, over the sandboxes `f` matches.
+    pub fn counts(&self, f: &ListFilter) -> R<Counts> {
+        let mut sql = String::from(
+            "SELECT COALESCE(SUM(state IN ('starting','running','stopping')), 0),
+                    COALESCE(SUM(state = 'stopped'), 0),
+                    COALESCE(SUM(persistent != 0), 0),
+                    COALESCE(SUM(persistent = 0), 0)
+             FROM sandboxes WHERE state != 'destroyed'",
+        );
+        let mut args = Vec::new();
+        filter_sql(f, &mut sql, &mut args);
+        self.conn
+            .query_row(&sql, rusqlite::params_from_iter(args), |r| {
+                Ok(Counts {
+                    active: r.get(0)?,
+                    stopped: r.get(1)?,
+                    persistent: r.get(2)?,
+                    ephemeral: r.get(3)?,
+                })
+            })
+            .map_err(e)
+    }
+
+    // ---- Scoped API tokens ----
+
+    /// Records a new token and the digest it is recognised by.
+    pub fn insert_token(&self, t: &ScopedToken, digest: &[u8; 32]) -> R<()> {
+        let scopes: Vec<&str> = t.scopes.iter().map(|s| s.as_str()).collect();
+        self.conn
+            .execute(
+                &format!(
+                    "INSERT INTO api_tokens ({TOKEN_COLS}, digest) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
+                ),
+                params![
+                    t.id,
+                    t.name,
+                    serde_json::json!(scopes).to_string(),
+                    t.sandbox_id,
+                    t.label_selector.as_ref().map(labels_to_sql),
+                    t.created_at,
+                    t.expires_at,
+                    t.revoked_at,
+                    t.last_used_at,
+                    &digest[..],
+                ],
+            )
+            .map_err(e)?;
+        Ok(())
+    }
+
+    /// The token `id`, revoked and expired ones included, with its digest. For [`crate::auth::authenticate`] alone:
+    /// nothing else reads a digest.
+    pub fn token_for_auth(&self, id: &str) -> R<Option<(ScopedToken, [u8; 32])>> {
+        self.conn
+            .query_row(
+                &format!("SELECT {TOKEN_COLS}, digest FROM api_tokens WHERE id = ?1"),
+                [id],
+                |r| Ok((token_row(r)?, r.get(9)?)),
+            )
+            .optional()
+            .map_err(e)
+    }
+
+    /// Every token, oldest first; revoked ones only with `include_revoked`. One that does not read back (damaged, or
+    /// with a scope only a later version knows) authenticates nobody: it is left out and logged, and hides no other.
+    pub fn list_tokens(&self, include_revoked: bool) -> R<Vec<ScopedToken>> {
+        let mut st = self
+            .conn
+            .prepare(&format!(
+                "SELECT {TOKEN_COLS} FROM api_tokens WHERE revoked_at IS NULL OR ?1 ORDER BY created_at, id"
+            ))
+            .map_err(e)?;
+        let mut rows = st.query([include_revoked]).map_err(e)?;
+        let mut out = vec![];
+        while let Some(r) = rows.next().map_err(e)? {
+            match token_row(r) {
+                Ok(t) => out.push(t),
+                Err(err) => {
+                    let id = r.get::<_, String>(0).unwrap_or_default();
+                    eprintln!("home-sandboxd: API token {id:?} left out of the list: {err}");
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Revokes `id` at `at` and answers when it was revoked (the first time stands); `None`: no such token.
+    pub fn revoke_token(&self, id: &str, at: i64) -> R<Option<i64>> {
+        self.conn
+            .execute(
+                "UPDATE api_tokens SET revoked_at = ?2 WHERE id = ?1 AND revoked_at IS NULL",
+                params![id, at],
+            )
+            .map_err(e)?;
+        self.conn
+            .query_row("SELECT revoked_at FROM api_tokens WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(e)
+    }
+
+    /// Tests: any SQL on the state DB (aging or damaging a token).
+    #[cfg(test)]
+    pub fn raw(&self, sql: &str) {
+        self.conn.execute_batch(sql).unwrap();
     }
 
     /// `(id, disk_gib, state, upper_alloc_bytes)` of every non-destroyed persistent row (the persistent quota).
@@ -856,12 +1212,26 @@ impl Db {
 
     /// [`Self::release_with_alloc`] that also sets `needs_fsck` in the same statement (a sandbox's stop: a
     /// crash can never leave it `stopped` with a cut upper and no flag).
-    pub fn release_dormant(&self, id: &str, state: &str, alloc: Option<u64>, needs_fsck: bool) -> R<()> {
+    pub fn release_dormant(
+        &self,
+        id: &str,
+        state: &str,
+        alloc: Option<u64>,
+        needs_fsck: bool,
+        error: Option<&str>,
+    ) -> R<()> {
         self.conn
             .execute(
                 "UPDATE sandboxes SET ip = NULL, cid = NULL, tap = NULL, pid = NULL, state = ?2, updated_at = ?3,
-                 upper_alloc_bytes = ?4, needs_fsck = ?5 WHERE id = ?1",
-                params![id, state, now(), alloc_to_sql(alloc), i64::from(needs_fsck)],
+                 upper_alloc_bytes = ?4, needs_fsck = ?5, error = COALESCE(?6, error) WHERE id = ?1",
+                params![
+                    id,
+                    state,
+                    now(),
+                    alloc_to_sql(alloc),
+                    i64::from(needs_fsck),
+                    error
+                ],
             )
             .map_err(e)?;
         Ok(())
@@ -913,12 +1283,14 @@ impl Db {
 
     /// OSS Phase 2 `rebase`: a `stopped` persistent row now boots on `base` (`base_sha256`). With `fresh_upper` (a
     /// `workspace_only` rebase swapped in a new, `e2fsck`-clean upper) `needs_fsck` is cleared and the new upper's
-    /// allocation recorded too. `false` when the row is no longer a `stopped` persistent one.
+    /// allocation recorded too. `scrub_targets` is what the kept files carry from the bases left behind: in the same
+    /// statement, so no row is ever on a new base without it. `false` when the row is no longer a `stopped` persistent one.
     pub fn rebase(
         &self,
         id: &str,
         base: &str,
         sha256: &str,
+        scrub_targets: &str,
         fresh_upper: bool,
         alloc: Option<u64>,
     ) -> R<bool> {
@@ -927,9 +1299,9 @@ impl Db {
             .execute(
                 "UPDATE sandboxes SET base = ?2, base_sha256 = ?3,
                  needs_fsck = CASE WHEN ?4 THEN 0 ELSE needs_fsck END,
-                 upper_alloc_bytes = CASE WHEN ?4 THEN ?5 ELSE upper_alloc_bytes END
+                 upper_alloc_bytes = CASE WHEN ?4 THEN ?5 ELSE upper_alloc_bytes END, scrub_targets = ?6
                  WHERE id = ?1 AND state = 'stopped' AND persistent = 1",
-                params![id, base, sha256, fresh_upper, alloc_to_sql(alloc)],
+                params![id, base, sha256, fresh_upper, alloc_to_sql(alloc), scrub_targets],
             )
             .map_err(e)?;
         Ok(n == 1)
@@ -968,6 +1340,7 @@ mod tests {
             needs_fsck: false,
             name: None,
             labels: BTreeMap::new(),
+            scrub_targets: String::new(),
         }
     }
 
@@ -1001,7 +1374,7 @@ mod tests {
                 "starting"
             ))
             .is_err());
-        db.release(&ids[1], "destroyed").unwrap();
+        db.release(&ids[1], "destroyed", None).unwrap();
         assert_eq!(db.free_ip(&cfg).unwrap(), Some(Ipv4Addr::new(10, 200, 0, 11)));
         assert_eq!(db.free_cid(&cfg).unwrap(), Some(4));
         let hs = db.host_state().unwrap();
@@ -1097,14 +1470,17 @@ mod tests {
         );
         assert_eq!(db.get("sbx_c").unwrap().unwrap().upper_alloc_bytes, None);
         // Eviction: stopped -> destroyed + expired in one statement; anything else is left alone.
-        assert!(db.expire_and_destroy("sbx_h").unwrap());
+        assert!(db.expire_and_destroy("sbx_h", None).unwrap());
         let h = db.get("sbx_h").unwrap().unwrap();
         assert_eq!((h.state.as_str(), h.ip, h.tap), ("destroyed", None, None));
         assert_eq!(h.upper_alloc_bytes, None, "Phase 5g: an evicted upper is gone");
         assert!(h.expired_at.is_some());
-        assert!(!db.expire_and_destroy("sbx_h").unwrap(), "already destroyed");
         assert!(
-            !db.expire_and_destroy("sbx_c").unwrap(),
+            !db.expire_and_destroy("sbx_h", None).unwrap(),
+            "already destroyed"
+        );
+        assert!(
+            !db.expire_and_destroy("sbx_c", None).unwrap(),
             "running rows are never evicted"
         );
         assert_eq!(db.get("sbx_c").unwrap().unwrap().state, "running");
@@ -1148,6 +1524,7 @@ mod tests {
             (old.ttl_s, old.inbound.as_str(), old.isolated, old.expired_at),
             (None, "home-only", false, None)
         );
+        assert_eq!(old.scrub_targets, "");
         let mut r = row("sbx_p4", None, None, "running");
         r.ttl_s = Some(60);
         r.inbound = "open".into();
@@ -1236,7 +1613,7 @@ mod tests {
             .unwrap());
         assert_eq!(db.get("sbx_old").unwrap().unwrap().upper_alloc_bytes, None);
         // A stop records the reclaimed upper's allocation with the release.
-        db.release_with_alloc("sbx_old", "stopped", Some(7 << 20))
+        db.release_with_alloc("sbx_old", "stopped", Some(7 << 20), None)
             .unwrap();
         let r = db.get("sbx_old").unwrap().unwrap();
         assert_eq!(
@@ -1252,16 +1629,17 @@ mod tests {
         );
         assert!(!db.refresh_upper_alloc("sbx_new_none", "stopped", 1).unwrap());
         // A failed resume keeps its upper: measured, it is listed with its allocation.
-        db.release_with_alloc("sbx_bad", "failed", Some(5 << 20)).unwrap();
+        db.release_with_alloc("sbx_bad", "failed", Some(5 << 20), None)
+            .unwrap();
         assert_eq!(
             db.failed_rows().unwrap(),
             [("sbx_bad".to_string(), 4, Some(5 << 20))]
         );
         // A plain release (destroy, or a teardown that lost its upper) clears it.
-        db.release("sbx_bad", "destroyed").unwrap();
+        db.release("sbx_bad", "destroyed", None).unwrap();
         assert_eq!(db.get("sbx_bad").unwrap().unwrap().upper_alloc_bytes, None);
         // Eviction clears it with the destroy.
-        assert!(db.expire_and_destroy("sbx_old").unwrap());
+        assert!(db.expire_and_destroy("sbx_old", None).unwrap());
         assert_eq!(db.get("sbx_old").unwrap().unwrap().upper_alloc_bytes, None);
         // A new row is inserted as given (a `starting` one unmeasured).
         db.insert(&row("sbx_new", None, None, "starting")).unwrap();
@@ -1270,6 +1648,62 @@ mod tests {
         m.upper_alloc_bytes = Some(42);
         db.insert(&m).unwrap();
         assert_eq!(db.get("sbx_m").unwrap().unwrap(), m);
+    }
+
+    /// A final state and its reason are one statement: `Some` is written with the state, `None` keeps what the row has.
+    #[test]
+    fn a_release_sets_its_error_with_the_state_or_keeps_the_one_it_has() {
+        type End = fn(&Db, &str, Option<&str>);
+        // (what, the state it starts from, the one it ends in, the call)
+        let ends: [(&str, &str, &str, End); 4] = [
+            ("release", "running", "destroyed", |db, id, why| {
+                db.release(id, "destroyed", why).unwrap()
+            }),
+            ("release_with_alloc", "running", "failed", |db, id, why| {
+                db.release_with_alloc(id, "failed", Some(4096), why).unwrap()
+            }),
+            ("release_dormant", "running", "stopped", |db, id, why| {
+                db.release_dormant(id, "stopped", Some(4096), true, why).unwrap()
+            }),
+            ("expire_and_destroy", "stopped", "destroyed", |db, id, why| {
+                assert!(db.expire_and_destroy(id, why).unwrap())
+            }),
+        ];
+        for (what, from, to, end) in ends {
+            for (had, why, want) in [
+                (None, None, None),
+                (None, Some("new"), Some("new")),
+                (Some("old"), None, Some("old")),
+                (Some("old"), Some("new"), Some("new")),
+            ] {
+                let db = Db::open_memory().unwrap();
+                let mut r = row("sbx_e", Some(Ipv4Addr::new(10, 200, 0, 10)), Some(3), from);
+                r.error = had.map(String::from);
+                db.insert(&r).unwrap();
+                // Another row is never touched.
+                db.insert(&row("sbx_other", None, None, "stopped")).unwrap();
+                let writes = db.conn.total_changes();
+                end(&db, "sbx_e", why);
+                assert_eq!(
+                    db.conn.total_changes() - writes,
+                    1,
+                    "{what}: one row, written once"
+                );
+                let r = db.get("sbx_e").unwrap().unwrap();
+                assert_eq!(
+                    (r.state.as_str(), r.error.as_deref(), r.ip, r.cid),
+                    (to, want, None, None),
+                    "{what}: had {had:?}, given {why:?}"
+                );
+                assert_eq!(db.get("sbx_other").unwrap().unwrap().error, None, "{what}");
+            }
+        }
+        // Refused (not `stopped`): its error is not written either.
+        let db = Db::open_memory().unwrap();
+        db.insert(&row("sbx_live", None, None, "running")).unwrap();
+        assert!(!db.expire_and_destroy("sbx_live", Some("new")).unwrap());
+        let r = db.get("sbx_live").unwrap().unwrap();
+        assert_eq!((r.state.as_str(), r.error), ("running", None));
     }
 
     #[test]

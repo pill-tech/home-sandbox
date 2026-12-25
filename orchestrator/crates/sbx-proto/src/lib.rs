@@ -5,8 +5,9 @@
 //! `sbx-guest-agent` listens on `AF_VSOCK` `VMADDR_CID_ANY:5252` and sees the same frames.
 //!
 //! Frame: `u32` big-endian length `N` (tag + payload, `1..=MAX_FRAME`), one tag byte, `N-1` payload bytes.
-//! Byte-stream messages (`Stdin`, `Stdout`, `Stderr`, `SyncChunk`) carry raw bytes; structured messages
-//! carry one JSON object; `Ping`, `Pong`, `StdinEof` and `Shutdown` carry nothing.
+//! Byte-stream messages (`Stdin`, `Stdout`, `Stderr`, `SyncChunk`, `FsChunk`) carry raw bytes, `ProcOutput` and
+//! `ProcStdin` a short binary head and raw bytes; structured messages carry one JSON object; `Ping`, `Pong`, `StdinEof`,
+//! `FsWriteReady` and `Shutdown` carry nothing.
 //!
 //! One connection carries one request: `Ping` -> `Pong`; `ExecStart` -> (`Stdin`/`StdinEof`/`Signal` in,
 //! `Stdout`/`Stderr` out) -> `ExecExit`; `SyncStart` -> `SyncChunk`* -> `SyncDone`; `Shutdown` -> `Pong`
@@ -48,6 +49,30 @@
 //! was. An agent from before this ignores the fields (and runs the command on pipes), answers `ExecResize` with
 //! `bad_frame` "unknown frame tag 24", and ends the exec's stream on an in-band `Resize` it cannot decode: a host must
 //! only send `Resize` to an agent that has shown it knows tag 24.
+//!
+//! Files (v1.1, tags 25 to 41), each on a fresh connection, confined to the guest's sync root (`/workspace`). Paths are
+//! relative to it, or absolute under it; what comes back is always relative (`"."` is the root itself).
+//! * `FsStat` -> `FsStatOk`; `FsList` -> `FsListOk`; `FsMkdir` and `FsMove` -> `FsStatOk` (the new entry); `FsRemove` ->
+//!   `FsRemoved`.
+//! * `FsRead` -> `FsReadHead`, `FsChunk`*, `FsDone { bytes }`.
+//! * `FsWriteStart` -> `FsWriteReady`; then the host sends `FsChunk`* and `FsDone { bytes }` -> `FsStatOk`. Unless it
+//!   appends, a connection that ends before `FsDone` leaves the file as it was.
+//! * `FsWatchStart` -> `FsWatchReady`, then `FsWatchEvent`s until the host closes, or until `RootRemoved`. Events the
+//!   guest could not deliver are always reported, as an `Overflow` event.
+//!
+//! Detached processes (v1.1, tags 42 to 56): `ProcStart` -> `ProcInfo` and the connection ends; the process lives on in
+//! the guest, its output in a ring buffer. Every byte of output has an offset (its cursor), counted from 0 over stdout
+//! and stderr together.
+//! * `ProcAttach { cursor, follow }` -> `ProcAttachHead`, (`ProcOutput` | `ProcTruncated`)*, `ProcAttachEnd`. Attaching
+//!   again at `next_cursor` (or at the end of the last `ProcOutput`) goes on without a gap as long as the buffer still
+//!   holds it; `ProcTruncated` says exactly which bytes it no longer does.
+//! * `ProcList` -> `ProcListOk`; `ProcStatus` -> `ProcInfo`; `ProcStdin` -> `ProcStdinOk`; `ProcSignal` -> `Pong`;
+//!   `ProcDelete` -> `ProcDeleted`.
+//!
+//! An agent from before v1.1 answers any of tags 25 to 56 with `bad_frame` "unknown frame tag N".
+
+pub mod cred_env;
+pub mod oci;
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -80,6 +105,330 @@ pub struct ExecStart {
     /// The terminal's initial height (`pty` only; the guest defaults to 24 and clamps to `1..=1000`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rows: Option<u16>,
+    /// Run the command as root whatever user the base's OCI image names (the daemon's own commands; never set for a
+    /// client's exec). `false` is left off the wire, and an agent that does not know it runs everything as root.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub root: bool,
+}
+
+/// Most bytes one `FsRead` returns, and one `FsWriteStart` takes.
+pub const FS_MAX_READ_BYTES: u64 = 16 * 1024 * 1024;
+pub const FS_MAX_WRITE_BYTES: u64 = 16 * 1024 * 1024;
+/// Most stdin bytes one `ProcStdin` carries.
+pub const PROC_MAX_STDIN_BYTES: usize = 256 * 1024;
+/// A detached process's output buffer: default, smallest and largest.
+pub const PROC_DEFAULT_BUFFER_BYTES: u32 = 1 << 20;
+pub const PROC_MIN_BUFFER_BYTES: u32 = 4 * 1024;
+pub const PROC_MAX_BUFFER_BYTES: u32 = 4 << 20;
+/// How long an exited process and its output are kept: default and longest, in seconds.
+pub const PROC_DEFAULT_RETAIN_S: u32 = 300;
+pub const PROC_MAX_RETAIN_S: u32 = 3600;
+
+/// `ProcOutput::stream`.
+pub const STREAM_STDOUT: u8 = 1;
+pub const STREAM_STDERR: u8 = 2;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct FsStatReq {
+    pub path: String,
+    /// Follow symlinks (never out of the sync root) instead of describing the link itself.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub follow_symlinks: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FsEntryKind {
+    File,
+    Dir,
+    Symlink,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsEntry {
+    /// Relative to the sync root, without a leading `/`; `"."` is the root itself.
+    pub path: String,
+    /// The last component of `path`.
+    pub name: String,
+    pub kind: FsEntryKind,
+    pub size: u64,
+    /// Permission bits (`st_mode & 0o7777`).
+    pub mode: u32,
+    /// Unix epoch milliseconds.
+    pub mtime_ms: i64,
+    /// A symlink's own text, for information only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_target: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct FsListReq {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub recursive: bool,
+    /// Levels below `path` to list (`recursive` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_depth: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// Only entries whose path sorts after this one (the previous page's `next_cursor`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsListResult {
+    pub path: String,
+    pub entries: Vec<FsEntry>,
+    /// Where the next page starts; `None` on the last one.
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    /// The walk stopped at its cap: entries are missing that no cursor reaches.
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct FsReadReq {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsReadHead {
+    pub path: String,
+    /// The whole file's size.
+    pub size: u64,
+    pub offset: u64,
+    /// Bytes that follow.
+    pub length: u64,
+    /// The file goes on after them.
+    pub truncated: bool,
+    pub mtime_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct FsWriteStart {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
+    /// Create missing parent directories.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub parents: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub append: bool,
+    /// Refuse a file that exists.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub exclusive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_size: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct FsMkdirReq {
+    pub path: String,
+    /// Create missing parents, and take a directory that is already there.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub parents: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct FsMoveReq {
+    pub from: String,
+    pub to: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub overwrite: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct FsRemoveReq {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub recursive: bool,
+    /// A path that is not there is no error.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct FsWatchStart {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub recursive: bool,
+    /// Levels below `path` to watch (`recursive` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_depth: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_watches: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsWatchReady {
+    pub watch_id: u64,
+    pub root: String,
+    pub watched_dirs: u32,
+    /// Some directories are not watched (an `Overflow` event says so too).
+    pub overflow: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FsWatchKind {
+    Create,
+    Modify,
+    Remove,
+    Rename,
+    Attrib,
+    Overflow,
+    RootRemoved,
+}
+
+/// `FsWatchEvent::reason`.
+pub const OVERFLOW_KERNEL: &str = "kernel_queue_overflow";
+pub const OVERFLOW_WATCHES: &str = "watch_limit_reached";
+pub const OVERFLOW_BACKPRESSURE: &str = "stream_backpressure";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsWatchEvent {
+    /// 1, 2, 3... per stream.
+    pub seq: u64,
+    pub kind: FsWatchKind,
+    pub path: String,
+    /// Best effort.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_type: Option<FsEntryKind>,
+    /// The same on both halves of a rename.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cookie: Option<u32>,
+    /// `Overflow` only: `OVERFLOW_*`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// `Overflow` only: how many events are missing, when that is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped: Option<u64>,
+    pub ts_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ProcStart {
+    /// See [`valid_proc_id`]; the host makes it unguessable (`proc_<32 hex>`).
+    pub proc_id: String,
+    pub cmd: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffer_bytes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retain_s: Option<u32>,
+    /// Keep a pipe to its stdin for `ProcStdin`; otherwise its stdin is `/dev/null`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stdin_open: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProcState {
+    Running,
+    Exited,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcInfo {
+    pub id: String,
+    /// The command, cut short (its last item then ends in `...`) when it is very long.
+    pub cmd: Vec<String>,
+    pub cwd: String,
+    pub pid: u32,
+    pub state: ProcState,
+    /// `128 + signal` when a signal ended it.
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub signal: Option<i32>,
+    /// Unix seconds, as the two below.
+    pub started_at: i64,
+    #[serde(default)]
+    pub exited_at: Option<i64>,
+    /// When an exited process and its output are dropped.
+    #[serde(default)]
+    pub retain_until: Option<i64>,
+    pub buffer_bytes: u32,
+    pub buffered_bytes: u32,
+    /// The oldest byte still in the buffer.
+    pub tail_cursor: u64,
+    /// Where the next byte of output goes.
+    pub head_cursor: u64,
+    pub dropped_bytes: u64,
+    pub stdin_open: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcAttachReq {
+    pub proc_id: String,
+    #[serde(default)]
+    pub cursor: u64,
+    /// Go on until the process exits, not only to the end of what is buffered.
+    #[serde(default)]
+    pub follow: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcAttachHead {
+    pub proc_id: String,
+    pub state: ProcState,
+    pub requested_cursor: u64,
+    pub start_cursor: u64,
+    pub head_cursor: u64,
+    /// Output between `requested_cursor` and `start_cursor` is gone.
+    pub truncated: bool,
+    pub dropped_bytes: u64,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+}
+
+/// A piece of output: at most `CHUNK` bytes of one stream, the first at `offset`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcOutput {
+    /// `STREAM_STDOUT` or `STREAM_STDERR`.
+    pub stream: u8,
+    pub offset: u64,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcAttachEnd {
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    pub next_cursor: u64,
+    pub exited: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcTruncated {
+    pub from_cursor: u64,
+    pub to_cursor: u64,
+    pub dropped_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcStdin {
+    pub proc_id: String,
+    /// Close stdin after `data`.
+    pub eof: bool,
+    /// At most `PROC_MAX_STDIN_BYTES`; the agent refuses more with `payload_too_large`.
+    pub data: Vec<u8>,
+}
+
+/// A detached process's id: `1..=64` bytes of ASCII letters, digits, `-` and `_`.
+pub fn valid_proc_id(s: &str) -> bool {
+    s.len() <= 64 && valid_exec_id(s)
 }
 
 fn is_false(b: &bool) -> bool {
@@ -162,6 +511,63 @@ pub enum Message {
         cols: u16,
         rows: u16,
     },
+    // Files and detached processes: see the module docs.
+    FsStat(FsStatReq),
+    FsStatOk(FsEntry),
+    FsList(FsListReq),
+    FsListOk(FsListResult),
+    FsRead(FsReadReq),
+    FsReadHead(FsReadHead),
+    /// At most `CHUNK` bytes of a file, either way.
+    FsChunk(Vec<u8>),
+    FsDone {
+        bytes: u64,
+    },
+    FsWriteStart(FsWriteStart),
+    FsWriteReady,
+    FsMkdir(FsMkdirReq),
+    FsMove(FsMoveReq),
+    FsRemove(FsRemoveReq),
+    FsRemoved {
+        path: String,
+        removed: bool,
+    },
+    FsWatchStart(FsWatchStart),
+    FsWatchReady(FsWatchReady),
+    FsWatchEvent(FsWatchEvent),
+    ProcStart(ProcStart),
+    ProcInfo(ProcInfo),
+    ProcList {
+        include_exited: bool,
+    },
+    ProcListOk {
+        processes: Vec<ProcInfo>,
+    },
+    ProcStatus {
+        proc_id: String,
+    },
+    ProcAttach(ProcAttachReq),
+    ProcAttachHead(ProcAttachHead),
+    ProcOutput(ProcOutput),
+    ProcAttachEnd(ProcAttachEnd),
+    ProcTruncated(ProcTruncated),
+    ProcStdin(ProcStdin),
+    ProcStdinOk {
+        written: u64,
+        eof: bool,
+    },
+    ProcSignal {
+        proc_id: String,
+        signal: i32,
+    },
+    ProcDelete {
+        proc_id: String,
+        force: bool,
+    },
+    ProcDeleted {
+        proc_id: String,
+        killed: bool,
+    },
 }
 
 /// What the guest did before a snapshot.
@@ -200,6 +606,38 @@ mod tag {
     pub const EXEC_KILL: u8 = 22;
     pub const RESIZE: u8 = 23;
     pub const EXEC_RESIZE: u8 = 24;
+    pub const FS_STAT: u8 = 25;
+    pub const FS_STAT_OK: u8 = 26;
+    pub const FS_LIST: u8 = 27;
+    pub const FS_LIST_OK: u8 = 28;
+    pub const FS_READ: u8 = 29;
+    pub const FS_READ_HEAD: u8 = 30;
+    pub const FS_CHUNK: u8 = 31;
+    pub const FS_DONE: u8 = 32;
+    pub const FS_WRITE_START: u8 = 33;
+    pub const FS_WRITE_READY: u8 = 34;
+    pub const FS_MKDIR: u8 = 35;
+    pub const FS_MOVE: u8 = 36;
+    pub const FS_REMOVE: u8 = 37;
+    pub const FS_REMOVED: u8 = 38;
+    pub const FS_WATCH_START: u8 = 39;
+    pub const FS_WATCH_READY: u8 = 40;
+    pub const FS_WATCH_EVENT: u8 = 41;
+    pub const PROC_START: u8 = 42;
+    pub const PROC_INFO: u8 = 43;
+    pub const PROC_LIST: u8 = 44;
+    pub const PROC_LIST_OK: u8 = 45;
+    pub const PROC_STATUS: u8 = 46;
+    pub const PROC_ATTACH: u8 = 47;
+    pub const PROC_ATTACH_HEAD: u8 = 48;
+    pub const PROC_OUTPUT: u8 = 49;
+    pub const PROC_ATTACH_END: u8 = 50;
+    pub const PROC_TRUNCATED: u8 = 51;
+    pub const PROC_STDIN: u8 = 52;
+    pub const PROC_STDIN_OK: u8 = 53;
+    pub const PROC_SIGNAL: u8 = 54;
+    pub const PROC_DELETE: u8 = 55;
+    pub const PROC_DELETED: u8 = 56;
 }
 
 #[derive(Debug)]
@@ -286,6 +724,45 @@ struct ExecResizeJson {
     rows: u16,
 }
 #[derive(Serialize, Deserialize)]
+struct RemovedJson {
+    path: String,
+    removed: bool,
+}
+#[derive(Serialize, Deserialize)]
+struct ProcListJson {
+    #[serde(default)]
+    include_exited: bool,
+}
+#[derive(Serialize, Deserialize)]
+struct ProcListOkJson {
+    processes: Vec<ProcInfo>,
+}
+#[derive(Serialize, Deserialize)]
+struct ProcIdJson {
+    proc_id: String,
+}
+#[derive(Serialize, Deserialize)]
+struct ProcStdinOkJson {
+    written: u64,
+    eof: bool,
+}
+#[derive(Serialize, Deserialize)]
+struct ProcSignalJson {
+    proc_id: String,
+    signal: i32,
+}
+#[derive(Serialize, Deserialize)]
+struct ProcDeleteJson {
+    proc_id: String,
+    #[serde(default)]
+    force: bool,
+}
+#[derive(Serialize, Deserialize)]
+struct ProcDeletedJson {
+    proc_id: String,
+    killed: bool,
+}
+#[derive(Serialize, Deserialize)]
 struct ErrJson {
     code: String,
     message: String,
@@ -307,6 +784,83 @@ fn check_exec_id(id: &str) -> Result<(), ProtoError> {
             "exec id must be 1..=128 of [A-Za-z0-9_-]".into(),
         ))
     }
+}
+
+fn check_proc_id(id: &str) -> Result<(), ProtoError> {
+    if valid_proc_id(id) {
+        Ok(())
+    } else {
+        Err(ProtoError::BadPayload(
+            "proc id must be 1..=64 of [A-Za-z0-9_-]".into(),
+        ))
+    }
+}
+
+fn check_chunk(n: usize) -> Result<(), ProtoError> {
+    if n > CHUNK {
+        return Err(ProtoError::BadPayload(format!(
+            "a chunk of {n} bytes exceeds {CHUNK}"
+        )));
+    }
+    Ok(())
+}
+
+/// `ProcOutput`: `[stream][offset: u64 BE][bytes]`.
+fn output_payload(o: &ProcOutput) -> Vec<u8> {
+    let mut p = Vec::with_capacity(9 + o.data.len());
+    p.push(o.stream);
+    p.extend_from_slice(&o.offset.to_be_bytes());
+    p.extend_from_slice(&o.data);
+    p
+}
+
+fn parse_output(p: &[u8]) -> Result<ProcOutput, ProtoError> {
+    let short = || ProtoError::BadPayload("short process output".into());
+    let (&stream, rest) = p.split_first().ok_or_else(short)?;
+    let (offset, data) = rest.split_first_chunk::<8>().ok_or_else(short)?;
+    if !matches!(stream, STREAM_STDOUT | STREAM_STDERR) {
+        return Err(ProtoError::BadPayload(format!("unknown output stream {stream}")));
+    }
+    check_chunk(data.len())?;
+    Ok(ProcOutput {
+        stream,
+        offset: u64::from_be_bytes(*offset),
+        data: data.to_vec(),
+    })
+}
+
+/// `ProcStdin::eof` in the flags byte; the other bits must be 0.
+const STDIN_FLAG_EOF: u8 = 1;
+
+/// `ProcStdin`: `[flags][id length: u16 BE][id][bytes]`.
+fn stdin_payload(s: &ProcStdin) -> Vec<u8> {
+    let mut p = Vec::with_capacity(3 + s.proc_id.len() + s.data.len());
+    p.push(if s.eof { STDIN_FLAG_EOF } else { 0 });
+    p.extend_from_slice(&(s.proc_id.len() as u16).to_be_bytes());
+    p.extend_from_slice(s.proc_id.as_bytes());
+    p.extend_from_slice(&s.data);
+    p
+}
+
+fn parse_stdin(p: &[u8]) -> Result<ProcStdin, ProtoError> {
+    let short = || ProtoError::BadPayload("short process stdin".into());
+    let (&flags, rest) = p.split_first().ok_or_else(short)?;
+    if flags & !STDIN_FLAG_EOF != 0 {
+        return Err(ProtoError::BadPayload(format!("unknown stdin flags {flags:#x}")));
+    }
+    let (n, rest) = rest.split_first_chunk::<2>().ok_or_else(short)?;
+    let n = usize::from(u16::from_be_bytes(*n));
+    if rest.len() < n {
+        return Err(short());
+    }
+    let (id, data) = rest.split_at(n);
+    let id = std::str::from_utf8(id).map_err(|_| ProtoError::BadPayload("proc id is not UTF-8".into()))?;
+    check_proc_id(id)?;
+    Ok(ProcStdin {
+        proc_id: id.to_string(),
+        eof: flags & STDIN_FLAG_EOF != 0,
+        data: data.to_vec(),
+    })
 }
 
 impl Message {
@@ -368,11 +922,99 @@ impl Message {
                     rows: *rows,
                 }),
             ),
+            Message::FsStat(r) => (tag::FS_STAT, json(r)),
+            Message::FsStatOk(e) => (tag::FS_STAT_OK, json(e)),
+            Message::FsList(r) => (tag::FS_LIST, json(r)),
+            Message::FsListOk(r) => (tag::FS_LIST_OK, json(r)),
+            Message::FsRead(r) => (tag::FS_READ, json(r)),
+            Message::FsReadHead(h) => (tag::FS_READ_HEAD, json(h)),
+            Message::FsChunk(b) => (tag::FS_CHUNK, b.clone()),
+            Message::FsDone { bytes } => (tag::FS_DONE, json(&BytesJson { bytes: *bytes })),
+            Message::FsWriteStart(r) => (tag::FS_WRITE_START, json(r)),
+            Message::FsWriteReady => (tag::FS_WRITE_READY, vec![]),
+            Message::FsMkdir(r) => (tag::FS_MKDIR, json(r)),
+            Message::FsMove(r) => (tag::FS_MOVE, json(r)),
+            Message::FsRemove(r) => (tag::FS_REMOVE, json(r)),
+            Message::FsRemoved { path, removed } => (
+                tag::FS_REMOVED,
+                json(&RemovedJson {
+                    path: path.clone(),
+                    removed: *removed,
+                }),
+            ),
+            Message::FsWatchStart(r) => (tag::FS_WATCH_START, json(r)),
+            Message::FsWatchReady(r) => (tag::FS_WATCH_READY, json(r)),
+            Message::FsWatchEvent(e) => (tag::FS_WATCH_EVENT, json(e)),
+            Message::ProcStart(r) => (tag::PROC_START, json(r)),
+            Message::ProcInfo(i) => (tag::PROC_INFO, json(i)),
+            Message::ProcList { include_exited } => (
+                tag::PROC_LIST,
+                json(&ProcListJson {
+                    include_exited: *include_exited,
+                }),
+            ),
+            Message::ProcListOk { processes } => (
+                tag::PROC_LIST_OK,
+                json(&ProcListOkJson {
+                    processes: processes.clone(),
+                }),
+            ),
+            Message::ProcStatus { proc_id } => (
+                tag::PROC_STATUS,
+                json(&ProcIdJson {
+                    proc_id: proc_id.clone(),
+                }),
+            ),
+            Message::ProcAttach(r) => (tag::PROC_ATTACH, json(r)),
+            Message::ProcAttachHead(h) => (tag::PROC_ATTACH_HEAD, json(h)),
+            Message::ProcOutput(o) => (tag::PROC_OUTPUT, output_payload(o)),
+            Message::ProcAttachEnd(e) => (tag::PROC_ATTACH_END, json(e)),
+            Message::ProcTruncated(t) => (tag::PROC_TRUNCATED, json(t)),
+            Message::ProcStdin(s) => (tag::PROC_STDIN, stdin_payload(s)),
+            Message::ProcStdinOk { written, eof } => (
+                tag::PROC_STDIN_OK,
+                json(&ProcStdinOkJson {
+                    written: *written,
+                    eof: *eof,
+                }),
+            ),
+            Message::ProcSignal { proc_id, signal } => (
+                tag::PROC_SIGNAL,
+                json(&ProcSignalJson {
+                    proc_id: proc_id.clone(),
+                    signal: *signal,
+                }),
+            ),
+            Message::ProcDelete { proc_id, force } => (
+                tag::PROC_DELETE,
+                json(&ProcDeleteJson {
+                    proc_id: proc_id.clone(),
+                    force: *force,
+                }),
+            ),
+            Message::ProcDeleted { proc_id, killed } => (
+                tag::PROC_DELETED,
+                json(&ProcDeletedJson {
+                    proc_id: proc_id.clone(),
+                    killed: *killed,
+                }),
+            ),
+        }
+    }
+
+    /// What `decode` would refuse whatever the frame's size.
+    fn check(&self) -> Result<(), ProtoError> {
+        match self {
+            Message::FsChunk(b) => check_chunk(b.len()),
+            Message::ProcOutput(o) => check_chunk(o.data.len()),
+            Message::ProcStdin(s) => check_proc_id(&s.proc_id),
+            _ => Ok(()),
         }
     }
 
     /// Encode to one complete frame (length prefix included).
     pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        self.check()?;
         let (t, payload) = self.tag_and_payload();
         let n = payload.len() + 1;
         if n > MAX_FRAME {
@@ -470,6 +1112,94 @@ impl Message {
                 Ok(Message::Error {
                     code: e.code,
                     message: e.message,
+                })
+            }
+            tag::FS_STAT => Ok(Message::FsStat(parse(p)?)),
+            tag::FS_STAT_OK => Ok(Message::FsStatOk(parse(p)?)),
+            tag::FS_LIST => Ok(Message::FsList(parse(p)?)),
+            tag::FS_LIST_OK => Ok(Message::FsListOk(parse(p)?)),
+            tag::FS_READ => Ok(Message::FsRead(parse(p)?)),
+            tag::FS_READ_HEAD => Ok(Message::FsReadHead(parse(p)?)),
+            tag::FS_CHUNK => {
+                check_chunk(p.len())?;
+                Ok(Message::FsChunk(p.to_vec()))
+            }
+            tag::FS_DONE => Ok(Message::FsDone {
+                bytes: parse::<BytesJson>(p)?.bytes,
+            }),
+            tag::FS_WRITE_START => Ok(Message::FsWriteStart(parse(p)?)),
+            tag::FS_WRITE_READY => empty(Message::FsWriteReady),
+            tag::FS_MKDIR => Ok(Message::FsMkdir(parse(p)?)),
+            tag::FS_MOVE => Ok(Message::FsMove(parse(p)?)),
+            tag::FS_REMOVE => Ok(Message::FsRemove(parse(p)?)),
+            tag::FS_REMOVED => {
+                let j: RemovedJson = parse(p)?;
+                Ok(Message::FsRemoved {
+                    path: j.path,
+                    removed: j.removed,
+                })
+            }
+            tag::FS_WATCH_START => Ok(Message::FsWatchStart(parse(p)?)),
+            tag::FS_WATCH_READY => Ok(Message::FsWatchReady(parse(p)?)),
+            tag::FS_WATCH_EVENT => Ok(Message::FsWatchEvent(parse(p)?)),
+            tag::PROC_START => {
+                let r: ProcStart = parse(p)?;
+                if r.cmd.is_empty() {
+                    return Err(ProtoError::BadPayload("empty cmd".into()));
+                }
+                check_proc_id(&r.proc_id)?;
+                Ok(Message::ProcStart(r))
+            }
+            tag::PROC_INFO => Ok(Message::ProcInfo(parse(p)?)),
+            tag::PROC_LIST => Ok(Message::ProcList {
+                include_exited: parse::<ProcListJson>(p)?.include_exited,
+            }),
+            tag::PROC_LIST_OK => Ok(Message::ProcListOk {
+                processes: parse::<ProcListOkJson>(p)?.processes,
+            }),
+            tag::PROC_STATUS => {
+                let proc_id = parse::<ProcIdJson>(p)?.proc_id;
+                check_proc_id(&proc_id)?;
+                Ok(Message::ProcStatus { proc_id })
+            }
+            tag::PROC_ATTACH => {
+                let r: ProcAttachReq = parse(p)?;
+                check_proc_id(&r.proc_id)?;
+                Ok(Message::ProcAttach(r))
+            }
+            tag::PROC_ATTACH_HEAD => Ok(Message::ProcAttachHead(parse(p)?)),
+            tag::PROC_OUTPUT => Ok(Message::ProcOutput(parse_output(p)?)),
+            tag::PROC_ATTACH_END => Ok(Message::ProcAttachEnd(parse(p)?)),
+            tag::PROC_TRUNCATED => Ok(Message::ProcTruncated(parse(p)?)),
+            tag::PROC_STDIN => Ok(Message::ProcStdin(parse_stdin(p)?)),
+            tag::PROC_STDIN_OK => {
+                let j: ProcStdinOkJson = parse(p)?;
+                Ok(Message::ProcStdinOk {
+                    written: j.written,
+                    eof: j.eof,
+                })
+            }
+            tag::PROC_SIGNAL => {
+                let j: ProcSignalJson = parse(p)?;
+                check_proc_id(&j.proc_id)?;
+                Ok(Message::ProcSignal {
+                    proc_id: j.proc_id,
+                    signal: j.signal,
+                })
+            }
+            tag::PROC_DELETE => {
+                let j: ProcDeleteJson = parse(p)?;
+                check_proc_id(&j.proc_id)?;
+                Ok(Message::ProcDelete {
+                    proc_id: j.proc_id,
+                    force: j.force,
+                })
+            }
+            tag::PROC_DELETED => {
+                let j: ProcDeletedJson = parse(p)?;
+                Ok(Message::ProcDeleted {
+                    proc_id: j.proc_id,
+                    killed: j.killed,
                 })
             }
             other => Err(ProtoError::UnknownTag(other)),
@@ -984,6 +1714,15 @@ mod tests {
             std::str::from_utf8(&enc[5..]).unwrap(),
             r#"{"cmd":["true"],"env":{},"cwd":null,"exec_id":"ex_ab"}"#
         );
+        // `root` is off the wire unless the daemon asks for it.
+        let own = ExecStart {
+            cmd: vec!["true".into()],
+            root: true,
+            ..Default::default()
+        };
+        let enc = Message::ExecStart(own.clone()).encode().unwrap();
+        assert_eq!(&enc[5..], br#"{"cmd":["true"],"env":{},"cwd":null,"root":true}"#);
+        assert_eq!(Message::decode(&enc[4..]).unwrap(), Message::ExecStart(own));
         // An old host's ExecStart decodes as no terminal.
         let mut old = vec![tag::EXEC_START];
         old.extend_from_slice(br#"{"cmd":["true"],"env":{},"cwd":null,"exec_id":"ex_ab"}"#);
@@ -1036,5 +1775,396 @@ mod tests {
             (o.cmd, o.exec_id.as_deref()),
             (vec!["sh".to_string()], Some("ex_x"))
         );
+    }
+
+    fn proc_info() -> ProcInfo {
+        ProcInfo {
+            id: "proc_00ff".into(),
+            cmd: vec!["sleep".into(), "9".into()],
+            cwd: "/workspace".into(),
+            pid: 42,
+            state: ProcState::Exited,
+            exit_code: Some(137),
+            signal: Some(9),
+            started_at: 1,
+            exited_at: Some(2),
+            retain_until: Some(302),
+            buffer_bytes: 4096,
+            buffered_bytes: 10,
+            tail_cursor: 5,
+            head_cursor: 15,
+            dropped_bytes: 5,
+            stdin_open: false,
+        }
+    }
+
+    /// One of each message of tags 25 to 56, in tag order.
+    fn files_and_processes() -> Vec<Message> {
+        let entry = FsEntry {
+            path: "a/l".into(),
+            name: "l".into(),
+            kind: FsEntryKind::Symlink,
+            size: 3,
+            mode: 0o777,
+            mtime_ms: -1,
+            link_target: Some("../x".into()),
+        };
+        let event = FsWatchEvent {
+            seq: 1,
+            kind: FsWatchKind::Overflow,
+            path: ".".into(),
+            entry_type: None,
+            cookie: None,
+            reason: Some(OVERFLOW_BACKPRESSURE.into()),
+            dropped: Some(7),
+            ts_ms: 9,
+        };
+        let id = || "proc_00ff".to_string();
+        vec![
+            Message::FsStat(FsStatReq {
+                path: "a".into(),
+                follow_symlinks: true,
+            }),
+            Message::FsStatOk(entry.clone()),
+            Message::FsList(FsListReq {
+                path: ".".into(),
+                recursive: true,
+                max_depth: Some(3),
+                limit: Some(10),
+                cursor: Some("a/b".into()),
+            }),
+            Message::FsListOk(FsListResult {
+                path: ".".into(),
+                entries: vec![entry],
+                next_cursor: Some("a/l".into()),
+                truncated: false,
+            }),
+            Message::FsRead(FsReadReq {
+                path: "a".into(),
+                offset: Some(1),
+                limit: Some(2),
+            }),
+            Message::FsReadHead(FsReadHead {
+                path: "a".into(),
+                size: 9,
+                offset: 1,
+                length: 2,
+                truncated: true,
+                mtime_ms: 5,
+            }),
+            Message::FsChunk(vec![0xff; CHUNK]),
+            Message::FsDone { bytes: u64::MAX },
+            Message::FsWriteStart(FsWriteStart {
+                path: "a".into(),
+                mode: Some(0o600),
+                parents: true,
+                append: false,
+                exclusive: true,
+                expected_size: Some(1),
+            }),
+            Message::FsWriteReady,
+            Message::FsMkdir(FsMkdirReq {
+                path: "d".into(),
+                parents: true,
+                mode: None,
+            }),
+            Message::FsMove(FsMoveReq {
+                from: "a".into(),
+                to: "b".into(),
+                overwrite: true,
+            }),
+            Message::FsRemove(FsRemoveReq {
+                path: "d".into(),
+                recursive: true,
+                force: true,
+            }),
+            Message::FsRemoved {
+                path: "d".into(),
+                removed: false,
+            },
+            Message::FsWatchStart(FsWatchStart {
+                path: ".".into(),
+                recursive: true,
+                max_depth: None,
+                max_watches: Some(2),
+            }),
+            Message::FsWatchReady(FsWatchReady {
+                watch_id: 1,
+                root: ".".into(),
+                watched_dirs: 2,
+                overflow: true,
+            }),
+            Message::FsWatchEvent(event),
+            Message::ProcStart(ProcStart {
+                proc_id: id(),
+                cmd: vec!["cat".into()],
+                env: BTreeMap::from([("A".into(), "b".into())]),
+                cwd: Some("/".into()),
+                buffer_bytes: Some(4096),
+                retain_s: Some(0),
+                stdin_open: true,
+            }),
+            Message::ProcInfo(proc_info()),
+            Message::ProcList { include_exited: true },
+            Message::ProcListOk {
+                processes: vec![proc_info()],
+            },
+            Message::ProcStatus { proc_id: id() },
+            Message::ProcAttach(ProcAttachReq {
+                proc_id: id(),
+                cursor: 5,
+                follow: true,
+            }),
+            Message::ProcAttachHead(ProcAttachHead {
+                proc_id: id(),
+                state: ProcState::Running,
+                requested_cursor: 0,
+                start_cursor: 5,
+                head_cursor: 15,
+                truncated: true,
+                dropped_bytes: 5,
+                exit_code: None,
+            }),
+            Message::ProcOutput(ProcOutput {
+                stream: STREAM_STDERR,
+                offset: u64::MAX - 1,
+                data: vec![0; CHUNK],
+            }),
+            Message::ProcAttachEnd(ProcAttachEnd {
+                exit_code: Some(0),
+                next_cursor: 15,
+                exited: true,
+            }),
+            Message::ProcTruncated(ProcTruncated {
+                from_cursor: 1,
+                to_cursor: 4,
+                dropped_bytes: 3,
+            }),
+            Message::ProcStdin(ProcStdin {
+                proc_id: id(),
+                eof: true,
+                data: vec![0x80; PROC_MAX_STDIN_BYTES],
+            }),
+            Message::ProcStdinOk {
+                written: 3,
+                eof: true,
+            },
+            Message::ProcSignal {
+                proc_id: id(),
+                signal: 15,
+            },
+            Message::ProcDelete {
+                proc_id: id(),
+                force: true,
+            },
+            Message::ProcDeleted {
+                proc_id: id(),
+                killed: true,
+            },
+        ]
+    }
+
+    #[test]
+    fn files_and_processes_are_tags_25_to_56_and_round_trip() {
+        let all = files_and_processes();
+        assert_eq!(all.len(), 32);
+        for (i, m) in all.into_iter().enumerate() {
+            let b = m.encode().unwrap();
+            assert_eq!(b[4] as usize, 25 + i, "{m:?}");
+            assert_eq!(read_msg(&mut Cursor::new(b)).unwrap(), m);
+        }
+        // The next one is still free, and says so the way an older agent does for all of the above.
+        let e = Message::decode(&[57]).unwrap_err();
+        assert_eq!(e.to_string(), "unknown frame tag 57");
+    }
+
+    /// Exactly what the earlier releases put on the wire.
+    #[test]
+    fn tags_1_to_24_encode_as_before() {
+        let id = || "ex_1".to_string();
+        let golden: Vec<(Message, u8, &str)> = vec![
+            (Message::Ping, 1, ""),
+            (Message::Pong, 2, ""),
+            (
+                Message::ExecStart(ExecStart {
+                    cmd: vec!["a".into()],
+                    ..Default::default()
+                }),
+                3,
+                r#"{"cmd":["a"],"env":{},"cwd":null}"#,
+            ),
+            (Message::Stdin(b"in".to_vec()), 4, "in"),
+            (Message::StdinEof, 5, ""),
+            (Message::Stdout(b"o".to_vec()), 6, "o"),
+            (Message::Stderr(b"e".to_vec()), 7, "e"),
+            (Message::Signal(9), 8, r#"{"signal":9}"#),
+            (Message::ExecExit { code: 3 }, 9, r#"{"code":3}"#),
+            (Message::SyncStart { path: None }, 10, r#"{"path":null}"#),
+            (Message::SyncChunk(b"t".to_vec()), 11, "t"),
+            (Message::SyncDone { bytes: 5 }, 12, r#"{"bytes":5}"#),
+            (Message::Shutdown, 13, ""),
+            (
+                Message::Error {
+                    code: "c".into(),
+                    message: "m".into(),
+                },
+                14,
+                r#"{"code":"c","message":"m"}"#,
+            ),
+            (
+                Message::PrepareSnapshot { freeze: true },
+                15,
+                r#"{"freeze":true}"#,
+            ),
+            (
+                Message::PrepareSnapshotDone(SnapshotPrep::default()),
+                16,
+                r#"{"cleaned_bytes":0,"trimmed_bytes":0,"frozen":false}"#,
+            ),
+            (Message::ThawSnapshot, 17, ""),
+            (
+                Message::ThawSnapshotDone { auto_thawed: true },
+                18,
+                r#"{"auto_thawed":true}"#,
+            ),
+            (Message::TcpConnect { port: 80 }, 19, r#"{"port":80}"#),
+            (Message::TcpConnected, 20, ""),
+            (
+                Message::ExecSignal { id: id(), signal: 2 },
+                21,
+                r#"{"id":"ex_1","signal":2}"#,
+            ),
+            (Message::ExecKill { id: id() }, 22, r#"{"id":"ex_1"}"#),
+            (
+                Message::Resize { cols: 80, rows: 24 },
+                23,
+                r#"{"cols":80,"rows":24}"#,
+            ),
+            (
+                Message::ExecResize {
+                    id: id(),
+                    cols: 80,
+                    rows: 24,
+                },
+                24,
+                r#"{"id":"ex_1","cols":80,"rows":24}"#,
+            ),
+        ];
+        assert_eq!(golden.len(), 24);
+        for (m, tag, payload) in golden {
+            let mut want = ((payload.len() + 1) as u32).to_be_bytes().to_vec();
+            want.push(tag);
+            want.extend_from_slice(payload.as_bytes());
+            assert_eq!(m.encode().unwrap(), want, "{m:?}");
+        }
+    }
+
+    #[test]
+    fn optional_fields_stay_off_the_wire_and_unknown_ones_are_ignored() {
+        let b = Message::FsStat(FsStatReq {
+            path: "a".into(),
+            follow_symlinks: false,
+        });
+        assert_eq!(&b.encode().unwrap()[5..], br#"{"path":"a"}"#);
+        let mut body = vec![25];
+        body.extend_from_slice(br#"{"path":"a","later":1}"#);
+        assert_eq!(Message::decode(&body).unwrap(), b);
+        let mut body = vec![42];
+        body.extend_from_slice(br#"{"proc_id":"p","cmd":["x"]}"#);
+        match Message::decode(&body).unwrap() {
+            Message::ProcStart(p) => {
+                assert_eq!((p.stdin_open, p.buffer_bytes, p.retain_s), (false, None, None))
+            }
+            m => panic!("{m:?}"),
+        }
+    }
+
+    #[test]
+    fn binary_frames_are_bounded_and_checked() {
+        let bad = |body: &[u8]| {
+            assert!(
+                matches!(Message::decode(body), Err(ProtoError::BadPayload(_))),
+                "{:?}",
+                &body[..body.len().min(8)]
+            )
+        };
+        // One byte over a chunk, encoded or decoded.
+        let over = vec![0u8; CHUNK + 1];
+        assert!(Message::FsChunk(over.clone()).encode().is_err());
+        let out = ProcOutput {
+            stream: STREAM_STDOUT,
+            offset: 0,
+            data: over.clone(),
+        };
+        assert!(Message::ProcOutput(out).encode().is_err());
+        bad(&[&[31], &over[..]].concat());
+        bad(&[&[49, 1, 0, 0, 0, 0, 0, 0, 0, 0], &over[..]].concat());
+        // Output: too short, or no such stream.
+        bad(&[49]);
+        bad(&[49, 1, 0, 0, 0, 0, 0, 0, 0]);
+        bad(&[49, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        bad(&[49, 3, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            Message::decode(&[49, 2, 0, 0, 0, 0, 0, 0, 1, 2, b'x']).unwrap(),
+            Message::ProcOutput(ProcOutput {
+                stream: STREAM_STDERR,
+                offset: 258,
+                data: b"x".to_vec()
+            })
+        );
+        // Stdin: too short, an id longer than the frame, a bad id, flags nobody knows.
+        bad(&[52]);
+        bad(&[52, 0, 0]);
+        bad(&[52, 0, 0, 5, b'p']);
+        bad(&[52, 0, 0, 0]);
+        bad(&[52, 0, 0, 1, b'/']);
+        bad(&[52, 0, 0, 1, 0xff]);
+        bad(&[52, 2, 0, 1, b'p']);
+        assert_eq!(
+            Message::decode(&[52, 1, 0, 1, b'p', b'h', b'i']).unwrap(),
+            Message::ProcStdin(ProcStdin {
+                proc_id: "p".into(),
+                eof: true,
+                data: b"hi".to_vec()
+            })
+        );
+        // Nothing gets past the frame limit.
+        let huge = ProcStdin {
+            proc_id: "p".into(),
+            eof: false,
+            data: vec![0; MAX_FRAME],
+        };
+        assert!(matches!(
+            Message::ProcStdin(huge).encode(),
+            Err(ProtoError::TooLarge(_))
+        ));
+        bad(&[34, 0]);
+    }
+
+    #[test]
+    fn proc_ids_are_checked_on_decode() {
+        assert!(valid_proc_id("proc_00ff") && valid_proc_id(&"a".repeat(64)));
+        for id in ["", "a b", "../x", "é", "a\n", &"a".repeat(65)] {
+            assert!(!valid_proc_id(id), "{id:?}");
+            let quoted = serde_json::to_string(id).unwrap();
+            for (tag, body) in [
+                (42, format!(r#"{{"proc_id":{quoted},"cmd":["x"]}}"#)),
+                (46, format!(r#"{{"proc_id":{quoted}}}"#)),
+                (47, format!(r#"{{"proc_id":{quoted},"cursor":0,"follow":true}}"#)),
+                (54, format!(r#"{{"proc_id":{quoted},"signal":9}}"#)),
+                (55, format!(r#"{{"proc_id":{quoted},"force":true}}"#)),
+            ] {
+                let mut b = vec![tag];
+                b.extend_from_slice(body.as_bytes());
+                assert!(
+                    matches!(Message::decode(&b), Err(ProtoError::BadPayload(_))),
+                    "{tag} {id:?}"
+                );
+            }
+        }
+        // No command.
+        let mut b = vec![42];
+        b.extend_from_slice(br#"{"proc_id":"p","cmd":[]}"#);
+        assert!(matches!(Message::decode(&b), Err(ProtoError::BadPayload(_))));
     }
 }

@@ -16,12 +16,13 @@ COPY oss-dev.packages /tmp/oss-dev.packages
 RUN apt-get update -qq \
  && grep -v '^#' /tmp/oss-dev.packages | xargs apt-get install -y -qq --no-install-recommends >/dev/null \
  && rm -rf /var/lib/apt/lists/* /var/cache/apt/*.bin /var/cache/apt/archives/*.deb /var/log/*.log /tmp/oss-dev.packages
-# Go (GOTOOLCHAIN=local: a go.mod `toolchain` line never downloads another Go at run time) and Node 24 with pnpm.
+# Go and Node 24 with pnpm. Go keeps upstream's GOTOOLCHAIN=auto (the build fails if a release ships another default):
+# only a go.mod that asks for a newer Go downloads one, into the user's module cache.
 COPY dl/go.tar.gz dl/node24.tar.xz /tmp/dl/
 RUN tar -C /usr/local -xzf /tmp/dl/go.tar.gz \
- && sed -i 's/^GOTOOLCHAIN=.*/GOTOOLCHAIN=local/' /usr/local/go/go.env \
- && grep -qx 'GOTOOLCHAIN=local' /usr/local/go/go.env \
+ && grep -qx 'GOTOOLCHAIN=auto' /usr/local/go/go.env \
  && ln -sf /usr/local/go/bin/go /usr/local/go/bin/gofmt /usr/local/bin/ \
+ && go env GOTOOLCHAIN | grep -qx auto \
  && go version | grep -qF "go${GO_VERSION} " \
  && rm -rf /root/.config/go \
  && mkdir -p /opt/node/24 \

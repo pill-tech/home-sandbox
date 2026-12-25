@@ -55,6 +55,7 @@ fn put_dormant(e: &Env, n: u64, state: &str, disk_gib: u32, alloc: Option<u64>, 
         needs_fsck: false,
         name: None,
         labels: Default::default(),
+        scrub_targets: String::new(),
     };
     e.mgr.db().insert(&r).unwrap();
     e.mgr.db().set_updated_at(&id, now() - age).unwrap();

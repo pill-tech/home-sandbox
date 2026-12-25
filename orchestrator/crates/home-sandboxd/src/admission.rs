@@ -606,8 +606,14 @@ pub mod tests {
         assert!(resources(None, Some(511), None).is_err());
         assert!(resources(None, Some(32769), None).is_err());
         assert!(resources(None, None, Some(3)).is_err());
-        assert!(resources(None, None, Some(65)).is_err());
-        assert!(resources(Some(16), Some(32768), Some(64)).is_ok());
+        assert_eq!(
+            resources(None, None, Some(257)).unwrap_err(),
+            "disk_gib=257 is out of range 4..=256"
+        );
+        for gib in [64, 65, 128, 256] {
+            let r = resources(Some(16), Some(32768), Some(gib)).unwrap();
+            assert_eq!((r.disk_gib, r.disk_bytes), (gib, u64::from(gib) * GIB));
+        }
         assert!(resources(Some(1), Some(512), Some(4)).is_ok());
     }
 
@@ -1013,6 +1019,42 @@ pub mod tests {
         assert!(p.disk(Path::new("/")).unwrap().free_pct() > cfg.disk_floor_pct);
         h.committed_disk_bytes = 38 * GIB;
         assert!(adm(&cfg, &p, h, r64).is_ok(), "64 + 38 <= 102.4");
+    }
+
+    /// The largest upper (256 GiB) is charged at its whole cap by both disk gates, as every other size: a sparse file
+    /// that allocates nothing yet is no way past the floor or tier 2.
+    #[test]
+    fn the_largest_upper_is_charged_its_whole_cap() {
+        let cfg = Config {
+            oci_cache_reserve_gib: 0,
+            ..Config::default()
+        };
+        let big = resources(Some(16), Some(32768), Some(256)).unwrap();
+        // 1 TiB, 30 % free: 204.8 GiB above the floor. 128 GiB fits, 256 GiB does not, on an otherwise empty host.
+        let p = FakeProbe::new(90_000, 30.0);
+        p.total.store(TIB, Ordering::SeqCst);
+        let half = resources(Some(16), Some(32768), Some(128)).unwrap();
+        assert!(adm(&cfg, &p, st(0, 0), half).is_ok());
+        let f = admit_gated(&cfg, &read_probes(&cfg, &p), st(0, 0), big).unwrap_err();
+        assert_eq!(f.gate, Gate::DiskCommitments, "{f:?}");
+        // 1 TiB, all free: tier 2 is 665.6 GiB, so two 256 GiB uppers fit, however little they allocate, and a third does
+        // not; the commitments (921.6 GiB above the floor) would still have let it in.
+        let p = FakeProbe::new(90_000, 100.0);
+        p.total.store(TIB, Ordering::SeqCst);
+        let mut h = st(1, 1024);
+        h.active_disk_bytes = 256 * GIB;
+        h.committed_disk_bytes = 256 * GIB;
+        assert!(adm(&cfg, &p, h, big).is_ok());
+        h.active_disk_bytes = 512 * GIB;
+        h.committed_disk_bytes = 512 * GIB;
+        let f = admit_gated(&cfg, &read_probes(&cfg, &p), h, big).unwrap_err();
+        assert_eq!(f.gate, Gate::ActiveBudget, "{f:?}");
+        assert_eq!(f.short_bytes, 768 * GIB - active_budget_bytes(&cfg, TIB));
+        // A resume of a dormant one is charged the rest of its cap.
+        assert_eq!(
+            Resources::for_resume(16, 32768, 256, 100 * GIB).disk_bytes,
+            156 * GIB
+        );
     }
 
     #[test]

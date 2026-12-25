@@ -280,6 +280,41 @@ class UnitLint(unittest.TestCase):
         self.assertIn("/usr/local/bin/home-sandbox-http-bridge-proxy", UL.installed_binaries(REPO))
         self.assertIn("/usr/local/sbin/home-sandbox-egress", UL.installed_binaries(REPO))
 
+    def test_daemon_unit_delegates_its_cgroup(self):
+        # The per-VM limits (cgroup.rs) need the unit's subtree; the daemon gets no capability for it.
+        d, u = self.copy()
+        p = os.path.join(u, "home-sandboxd.service.in")
+        with open(p) as f:
+            body = f.read()
+        self.assertIn("\nCapabilityBoundingSet=CAP_NET_ADMIN CAP_SETUID CAP_SETGID CAP_CHOWN CAP_FOWNER "
+                      "CAP_DAC_OVERRIDE CAP_KILL\n", body)
+        for new in ("", "Delegate=cpu memory pids\n"):
+            with open(p, "w") as f:
+                f.write(body.replace("Delegate=cpu memory io pids\n", new))
+            rc, out = self.lint(u, d)
+            self.assertEqual(rc, 1)
+            self.assertIn("home-sandboxd.service.in: must set Delegate=cpu memory io pids", out)
+
+    def test_delegated_cgroups_stay_writable(self):
+        d, u = self.copy()
+        p = os.path.join(u, "home-sandboxd.service.in")
+        with open(p) as f:
+            body = f.read()
+        self.assertNotIn("ProtectControlGroups", body)
+        for v, bad in (("yes", True), ("true", True), ("1", True), ("strict", True), ("no", False), ("false", False)):
+            with open(p, "w") as f:
+                f.write(body.replace("\nDelegate=", f"\nProtectControlGroups={v}\nDelegate="))
+            rc, out = self.lint(u, d)
+            self.assertEqual(rc, int(bad), out)
+            self.assertEqual(f"ProtectControlGroups={v} makes the delegated cgroups (Delegate=) read-only" in out, bad, out)
+        # A unit that delegates nothing may protect them.
+        with open(p, "w") as f:
+            f.write(body)
+        with open(os.path.join(u, "home-sandbox-x.service"), "w") as f:
+            f.write("[Unit]\nDescription=x\n[Service]\nExecStart=/bin/true\nProtectControlGroups=yes\n")
+        rc, out = self.lint(u, d)
+        self.assertEqual(rc, 0, out)
+
     def test_template_placeholders(self):
         # @REQUIRES_MOUNTS@ opens a line of the daemon's template: linted as the line it prefixes (RequiresMountsFor=
         # is then optional for this pool unit); a socket template without a listener is still caught.

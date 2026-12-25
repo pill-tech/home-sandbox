@@ -16,6 +16,13 @@ target/
 __pycache__/
 *.pyc
 
+# SDK build outputs
+node_modules/
+sdk/typescript/dist/
+sdk/python/build/
+sdk/python/dist/
+*.egg-info/
+
 # Phase 2 build outputs: never commit kernels, images or binaries (checksums are reported instead)
 .phase2-artifacts/
 .phase3-artifacts/

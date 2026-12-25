@@ -303,6 +303,7 @@ fn env_for(url: &str) -> Env {
         credential: Some(TOKEN.into()),
         token: Some(TOKEN.into()),
         url: url.into(),
+        default_image: Ok(None),
         poll: Duration::from_millis(10),
         overall: Duration::from_secs(5),
         create_wait: Duration::from_secs(2),
@@ -310,6 +311,7 @@ fn env_for(url: &str) -> Env {
         save_wait: Duration::from_secs(2),
         command: Duration::from_secs(5),
         connect: http::CONNECT_TIMEOUT,
+        heavy_only: false,
     }
 }
 
@@ -371,18 +373,18 @@ fn hex(b: &[u8]) -> String {
 // ---- pure functions ----
 
 #[test]
-fn describe_declares_v1_fields_and_v1_1_capabilities() {
-    let d = describe();
+fn describe_declares_v1_fields_and_v1_1_and_v1_4_capabilities() {
+    let d = describe(false);
     assert_eq!(d["api"], 1);
     assert_eq!(d["name"], "Home Sandbox");
     assert_eq!(d["secrets"], json!(["HOME_SANDBOX_TOKEN"]));
     assert_eq!(
         d["create"],
-        json!(["project", "ttl", "from", "inbound", "isolated"])
+        json!(["project", "ttl", "from", "inbound", "isolated", "size", "vcpu", "ram_gb"])
     );
     assert_eq!(
         d["capabilities"],
-        json!({"endpoint": true, "resume": true, "closed_inbound": "home-only"})
+        json!({"endpoint": true, "endpoint_revoke": true, "resume": true, "closed_inbound": "home-only"})
     );
     // `closed_inbound` names a mode `create` accepts.
     assert!(d["create"].as_array().unwrap().contains(&json!("inbound")));
@@ -468,6 +470,24 @@ fn arguments_are_checked() {
         vec!["endpoint", "--", "sbx_1"],
         vec!["endpoint", "--", "sbx_1", "--port", "0"],
         vec!["endpoint", "--port", "70000", "--", "sbx_1"],
+        vec!["endpoint-revoke"],
+        vec!["endpoint-revoke", "--port", "80"],
+        vec!["endpoint-revoke", "--port", "80", "--"],
+        vec!["endpoint-revoke", "--", "-x", "--port", "80"],
+        vec!["endpoint-revoke", "--", "sbx_1"],
+        vec!["endpoint-revoke", "--", "sbx_1", "--port"],
+        vec!["endpoint-revoke", "--", "sbx_1", "sbx_2", "--port", "80"],
+        vec!["endpoint-revoke", "--port", "80", "--", "sbx_1", "--port", "80"],
+        vec![
+            "endpoint-revoke",
+            "--public",
+            "--",
+            "sbx_1",
+            "--public",
+            "--port",
+            "80",
+        ],
+        vec!["endpoint-revoke", "--", "sbx_1", "--port", "80", "--private"],
         vec!["warm", "delete"],
         vec!["warm", "delete", "--name", "a", "--id", "b"],
         vec!["warm", "save", "--name", "UPPER", "--", "sbx_1"],
@@ -490,13 +510,19 @@ fn arguments_are_checked() {
 #[test]
 fn images_and_create_bodies() {
     assert_eq!(
-        plan_image("default").unwrap(),
+        plan_image("default", DEFAULT_IMAGE).unwrap(),
         ("generic".into(), Some("default"))
     );
-    assert_eq!(plan_image("large").unwrap(), ("generic".into(), Some("large")));
-    assert_eq!(plan_image("pill-rust").unwrap(), ("pill-rust".into(), None));
     assert_eq!(
-        plan_image("pill-rust:xlarge").unwrap(),
+        plan_image("large", DEFAULT_IMAGE).unwrap(),
+        ("generic".into(), Some("large"))
+    );
+    assert_eq!(
+        plan_image("pill-rust", DEFAULT_IMAGE).unwrap(),
+        ("pill-rust".into(), None)
+    );
+    assert_eq!(
+        plan_image("pill-rust:xlarge", DEFAULT_IMAGE).unwrap(),
         ("pill-rust".into(), Some("xlarge"))
     );
     let o = CreateOpts::default();
@@ -519,8 +545,8 @@ fn images_and_create_bodies() {
     // The explicit heavier overrides keep their sizes, alone or on a named base.
     for (size, want) in [
         ("medium", (4, 8192, 32)),
-        ("large", (8, 16384, 64)),
-        ("xlarge", (16, 32768, 64)),
+        ("large", (8, 16384, 112)),
+        ("xlarge", (16, 32768, 128)),
     ] {
         assert_eq!(preset(size), Some(want), "{size}");
         assert_eq!(
@@ -529,11 +555,14 @@ fn images_and_create_bodies() {
         );
     }
     assert_eq!(
-        plan_image("pill-rust:micro").unwrap(),
+        plan_image("pill-rust:micro", DEFAULT_IMAGE).unwrap(),
         ("pill-rust".into(), Some("micro"))
     );
-    assert_eq!(plan_image("thread").unwrap(), ("generic".into(), Some("thread")));
-    assert!(plan_image("pill-rust:huge").is_err());
+    assert_eq!(
+        plan_image("thread", DEFAULT_IMAGE).unwrap(),
+        ("generic".into(), Some("thread"))
+    );
+    assert!(plan_image("pill-rust:huge", DEFAULT_IMAGE).is_err());
     for size in SIZES {
         assert!(preset(size).is_some(), "{size}");
     }
@@ -547,6 +576,7 @@ fn images_and_create_bodies() {
         from: Some("pill-base".into()),
         inbound: Some("open"),
         isolated: true,
+        ..CreateOpts::default()
     };
     // From a warm base: its own disk; pill's `default` asks no size.
     assert_eq!(
@@ -580,13 +610,18 @@ fn images_and_create_bodies() {
 
 #[test]
 fn credentials_and_redaction() {
+    let cred = |url: &str, token: &str| Credential {
+        url: url.into(),
+        token: token.into(),
+        default_image: Ok(None),
+    };
     assert_eq!(
         parse_credential("  tok-abc \n", None).unwrap(),
-        (DEFAULT_URL.into(), "tok-abc".into())
+        cred(DEFAULT_URL, "tok-abc")
     );
     assert_eq!(
         parse_credential("tok-abc", Some("http://127.0.0.1:9")).unwrap(),
-        ("http://127.0.0.1:9".into(), "tok-abc".into())
+        cred("http://127.0.0.1:9", "tok-abc")
     );
     assert_eq!(
         parse_credential(
@@ -594,7 +629,7 @@ fn credentials_and_redaction() {
             Some("http://x:1")
         )
         .unwrap(),
-        ("http://h.ts.net:7420".into(), "t-1".into())
+        cred("http://h.ts.net:7420", "t-1")
     );
     assert!(parse_credential(r#"{"url":"http://h:1"}"#, None).is_err());
     assert!(parse_credential(r#"{"token":"#, None).is_err());
@@ -736,6 +771,10 @@ fn a_daemon_that_accepts_but_never_answers_fails_within_the_short_timeouts() {
         (vec!["create", "--image", "default", "--thread", "t"], FAST_CHANGE),
         (vec!["destroy", "--", "sbx_1"], FAST_CHANGE),
         (vec!["endpoint", "--", "sbx_1", "--port", "80"], FAST_CHANGE),
+        (
+            vec!["endpoint-revoke", "--", "sbx_1", "--port", "80"],
+            FAST_CHANGE,
+        ),
     ]
     .into_iter()
     .map(|(args, bound)| {
@@ -1228,7 +1267,8 @@ fn endpoints_are_private_unless_asked_and_never_leak_their_key() {
         (code, j(&out)),
         (
             0,
-            json!({"url": "https://h.ts.net:7443/?_token=k3y41932", "port": 41932, "public": false})
+            json!({"url": "https://h.ts.net:7443/?_token=k3y41932", "port": 41932, "public": false,
+                "lifetime": "until_stopped"})
         )
     );
     assert!(err_out.is_empty(), "the URL is on stdout alone");
@@ -1245,7 +1285,7 @@ fn endpoints_are_private_unless_asked_and_never_leak_their_key() {
             b""
         )
         .1),
-        json!({"url": "https://h.ts.net:18443", "port": 3000, "public": true})
+        json!({"url": "https://h.ts.net:18443", "port": 3000, "public": true, "lifetime": "until_stopped"})
     );
     let (c, out, _) = cli(&e, &["endpoint", "--", "sbx_liar", "--port", "80"], b"");
     assert_eq!((c, j(&out)["error"]["code"].as_str()), (1, Some("not_private")));
@@ -1268,6 +1308,181 @@ fn endpoints_are_private_unless_asked_and_never_leak_their_key() {
         !out.contains("leakme") && out.contains("_token=[redacted]"),
         "{out}"
     );
+}
+
+/// v1.4: `endpoint` passes home-sandboxd's `lifetime` and `expires_at` on. An older daemon gives neither
+/// (`until_stopped`); anything but a short word and a positive whole number is a `bad_answer`, without the URL.
+#[test]
+fn an_endpoint_reports_its_lifetime() {
+    let given = Arc::new(Mutex::new(json!({})));
+    let extra = given.clone();
+    let m = mock(move |_, _, _| {
+        let mut v =
+            json!({"url": "https://h.test:7443/?_token=k3y", "port": 80, "public": false, "private": true});
+        for (k, x) in extra.lock().unwrap().as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        ok(v)
+    });
+    let e = env_for(&m.url());
+    let ask = |extra: Value| {
+        *given.lock().unwrap() = extra;
+        let (code, out, _) = cli(&e, &["endpoint", "--", "sbx_1", "--port", "80"], b"");
+        (code, out)
+    };
+    let longest = "x".repeat(64);
+    for (extra, lifetime, expires_at) in [
+        (json!({}), "until_stopped", None),
+        (json!({"lifetime": "until_stopped"}), "until_stopped", None),
+        (
+            json!({"lifetime": "fixed", "expires_at": 1_800_000_000u64}),
+            "fixed",
+            Some(1_800_000_000u64),
+        ),
+        (json!({"expires_at": 1}), "until_stopped", Some(1)),
+        (
+            json!({"lifetime": longest, "expires_at": null}),
+            longest.as_str(),
+            None,
+        ),
+    ] {
+        let (code, out) = ask(extra.clone());
+        let mut want = json!({"url": "https://h.test:7443/?_token=k3y", "port": 80, "public": false, "lifetime": lifetime});
+        if let Some(t) = expires_at {
+            want["expires_at"] = t.into();
+        }
+        assert_eq!((code, j(&out)), (0, want), "{extra}");
+    }
+    for bad in [
+        json!({"lifetime": null}),
+        json!({"lifetime": 1}),
+        json!({"lifetime": ""}),
+        json!({"lifetime": "until stopped"}),
+        json!({"lifetime": "a\nb"}),
+        json!({"lifetime": "é"}),
+        json!({"lifetime": "x".repeat(65)}),
+        json!({"expires_at": 0}),
+        json!({"expires_at": -1}),
+        json!({"expires_at": 1.5}),
+        json!({"expires_at": "1800000000"}),
+    ] {
+        let (code, out) = ask(bad.clone());
+        assert_eq!(
+            (code, j(&out)["error"]["code"].as_str()),
+            (1, Some("bad_answer")),
+            "{bad}: {out}"
+        );
+        assert!(!out.contains("k3y"), "{out}");
+    }
+}
+
+/// v1.4 `endpoint-revoke`: one `DELETE` for exactly the port and visibility named, `was_open` passed on, a daemon that
+/// does not confirm is a `bad_answer`, and no error shows a URL key.
+#[test]
+fn endpoint_revoke_revokes_one_port_and_reports_whether_it_was_open() {
+    let m = mock(|method, path, _| {
+        assert_eq!(method, "DELETE");
+        let revoked = |port: u16, public: bool, was_open: bool| {
+            ok(json!({"port": port, "public": public, "revoked": true, "was_open": was_open}))
+        };
+        match path {
+            "/v1/sandboxes/sbx_1/endpoints/8931" => revoked(8931, false, true),
+            "/v1/sandboxes/sbx_1/endpoints/8931?public=true" => revoked(8931, true, false),
+            "/v1/sandboxes/a%2Fb/endpoints/80" => revoked(80, false, false),
+            "/v1/sandboxes/sbx_1/endpoints/1" => ok(json!({"port": 1, "public": false})),
+            "/v1/sandboxes/sbx_1/endpoints/2" => ok(json!({"revoked": false, "was_open": true})),
+            "/v1/sandboxes/sbx_1/endpoints/3" => ok(json!({"revoked": true})),
+            "/v1/sandboxes/sbx_1/endpoints/4" => ok(json!({"revoked": "true", "was_open": true})),
+            "/v1/sandboxes/sbx_1/endpoints/5" => ok(json!({"revoked": true, "was_open": 1})),
+            "/v1/sandboxes/sbx_1/endpoints/6" => ok(json!([])),
+            "/v1/sandboxes/sbx_1/endpoints/7" => (200, "revoked".into()),
+            "/v1/sandboxes/sbx_1/endpoints/9" => err(
+                500,
+                "internal",
+                &format!("{TOKEN} at https://h:7443/?_token=leakme and %5Ftoken%3Dleakme2"),
+            ),
+            _ => err(
+                404,
+                "not_found",
+                "no sandbox sbx_gone (https://h:7443/?_token=leakme)",
+            ),
+        }
+    });
+    let e = env_for(&m.url());
+    let private = json!({"port": 8931, "public": false, "revoked": true, "was_open": true});
+    let public = json!({"port": 8931, "public": true, "revoked": true, "was_open": false});
+    for (args, want) in [
+        (
+            &["endpoint-revoke", "--", "sbx_1", "--port", "8931"][..],
+            &private,
+        ),
+        (&["endpoint-revoke", "--port", "8931", "--", "sbx_1"], &private),
+        (
+            &["endpoint-revoke", "--", "sbx_1", "--port", "8931", "--public"],
+            &public,
+        ),
+        (
+            &["endpoint-revoke", "--public", "--port", "8931", "--", "sbx_1"],
+            &public,
+        ),
+        (
+            &["endpoint-revoke", "--public", "--", "sbx_1", "--port", "8931"],
+            &public,
+        ),
+        (
+            &["endpoint-revoke", "--", "a/b", "--port", "80"],
+            &json!({"port": 80, "public": false, "revoked": true, "was_open": false}),
+        ),
+    ] {
+        let (code, out, err_out) = cli(&e, args, b"");
+        assert_eq!((code, &j(&out), err_out.as_str()), (0, want, ""), "{args:?}");
+    }
+    assert!(m.calls().iter().all(|(_, _, body)| body.is_empty()), "no body");
+    for port in ["1", "2", "3", "4", "5", "6", "7"] {
+        let (code, out, _) = cli(&e, &["endpoint-revoke", "--", "sbx_1", "--port", port], b"");
+        assert_eq!(
+            (code, j(&out)["error"]["code"].as_str()),
+            (1, Some("bad_answer")),
+            "{port}: {out}"
+        );
+    }
+    for (id, port, want) in [("sbx_1", "9", "internal"), ("sbx_gone", "80", "not_found")] {
+        let (code, out, _) = cli(&e, &["endpoint-revoke", "--", id, "--port", port], b"");
+        assert_eq!(
+            (code, j(&out)["error"]["code"].as_str()),
+            (1, Some(want)),
+            "{out}"
+        );
+        assert!(
+            !out.contains("leakme") && !out.contains(TOKEN) && out.contains("[redacted]"),
+            "{out}"
+        );
+    }
+    // Refused before anything is sent.
+    let sent = m.calls().len();
+    for port in ["0", "70000", "abc", "+80", "-1", ""] {
+        let (code, out, _) = cli(&e, &["endpoint-revoke", "--", "sbx_1", "--port", port], b"");
+        assert_eq!(
+            (code, j(&out)["error"]["code"].as_str()),
+            (2, Some("invalid_input")),
+            "{port}: {out}"
+        );
+    }
+    for args in [
+        &["endpoint-revoke", "--port", "80"][..],
+        &["endpoint-revoke", "--"],
+        &["endpoint-revoke", "--", "sbx_1"],
+        &["endpoint-revoke", "--", "sbx_1", "--port", "80", "--port", "81"],
+        &["endpoint-revoke", "--", "sbx_1", "--port", "80", "--force", "1"],
+    ] {
+        let (code, out, _) = cli(&e, args, b"");
+        assert_eq!(
+            (code, j(&out)["error"]["code"].as_str()),
+            (2, Some("bad_args")),
+            "{args:?}: {out}"
+        );
+    }
+    assert_eq!(m.calls().len(), sent);
 }
 
 #[test]
@@ -1459,6 +1674,180 @@ fn exec_streams_stdin_stdout_stderr_and_the_exit_code() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// stdout that takes 100 ms over its first write: the mock has closed its socket long before the client reads on.
+struct SlowStart {
+    got: Vec<u8>,
+}
+
+impl Write for SlowStart {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.got.is_empty() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        self.got.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `n` bytes of a repeating pattern, printable.
+fn letters(n: usize) -> Vec<u8> {
+    (0..n).map(|i| b'a' + (i % 23) as u8).collect()
+}
+
+/// The `os error 104` of a host across a WAN: home-sandboxd writes a fast command's output, exit and Close and closes
+/// the socket at once. A client frame that arrives after that is answered with a reset, which drops whatever of the
+/// output has not left yet. So with stdin at its end the EOF goes with the start frame, and nothing after it.
+#[test]
+fn an_eof_already_there_goes_with_the_start_frame() {
+    use tungstenite::protocol::frame::coding::CloseCode;
+    use tungstenite::Message;
+    const LEN: usize = 512 << 10;
+    for stdin in [None, Some(Vec::new())] {
+        let what = if stdin.is_none() {
+            "no stdin"
+        } else {
+            "an empty stdin"
+        };
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let e = env_for(&format!("http://{}", l.local_addr().unwrap()));
+        let mock = std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            let mut ws = tungstenite::accept(s).unwrap();
+            let start = ws.read().unwrap().into_text().unwrap().as_str().to_string();
+            // The two came in one write if the EOF is there without waiting at all.
+            ws.get_mut().set_nonblocking(true).unwrap();
+            let next = ws.read();
+            ws.get_mut().set_nonblocking(false).unwrap();
+            for c in letters(LEN).chunks(1024) {
+                if ws
+                    .write(Message::Binary([&[1u8][..], c].concat().into()))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            let _ = ws.write(Message::Text(r#"{"type":"exit","code":0}"#.into()));
+            let _ = ws.close(Some(tungstenite::protocol::CloseFrame {
+                code: CloseCode::Normal,
+                reason: "".into(),
+            }));
+            let _ = ws.flush();
+            drop(ws);
+            (start, next)
+        });
+        let (mut out, mut err) = (SlowStart { got: Vec::new() }, Vec::new());
+        let mut io = exec::Io {
+            stdin: stdin.map(|b| Box::new(Cursor::new(b)) as Box<dyn std::io::Read + Send>),
+            out: &mut out,
+            err: &mut err,
+            signals: false,
+        };
+        let r = exec::exec(&e.api().unwrap(), &e, "sbx_1", &["true".to_string()], &mut io);
+        drop(io);
+        let (start, next) = mock.join().unwrap();
+        let err = String::from_utf8_lossy(&err).into_owned();
+        let code = r.unwrap_or_else(|f| {
+            panic!(
+                "{what}: {}: {} (after {} bytes)",
+                f.code,
+                f.message,
+                out.got.len()
+            )
+        });
+        assert_eq!((code, err.as_str()), (0, ""), "{what}");
+        assert!(
+            out.got == letters(LEN),
+            "{what}: {} of {LEN} bytes",
+            out.got.len()
+        );
+        assert!(j(&start)["cmd"].is_array(), "{what}: {start}");
+        match next {
+            Ok(Message::Text(t)) => assert_eq!(j(t.as_str()), json!({"type": "eof"}), "{what}"),
+            other => panic!("{what}: no EOF with the start frame: {other:?}"),
+        }
+    }
+}
+
+/// A pause in milliseconds, then some bytes.
+type Piece = (u64, Vec<u8>);
+
+/// stdin in pieces, each after its pause.
+struct Pieces(std::collections::VecDeque<Piece>);
+
+impl std::io::Read for Pieces {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let Some((pause, mut piece)) = self.0.pop_front() else {
+            return Ok(0);
+        };
+        std::thread::sleep(Duration::from_millis(pause));
+        let n = piece.len().min(buf.len());
+        buf[..n].copy_from_slice(&piece[..n]);
+        if n < piece.len() {
+            self.0.push_front((0, piece.split_off(n)));
+        }
+        Ok(n)
+    }
+}
+
+/// Whether the first chunk is there before the start frame or comes long after it, all of stdin arrives, in order, and
+/// then the EOF (the mock echoes until it, then exits 7).
+#[test]
+fn stdin_arrives_whole_and_in_order_whenever_it_starts() {
+    let m = mock(|_, _, _| err(404, "not_found", "?"));
+    let e = env_for(&m.url());
+    let all = letters(1 << 20);
+    let cases: [(&str, Vec<Piece>); 6] = [
+        ("at once", vec![(0, b"small".to_vec())]),
+        ("at once, more than the queue holds", vec![(0, all)]),
+        (
+            "at once, then slowly",
+            vec![
+                (0, b"one ".to_vec()),
+                (60, b"two ".to_vec()),
+                (60, b"three".to_vec()),
+            ],
+        ),
+        ("late", vec![(60, b"one ".to_vec()), (60, b"two".to_vec())]),
+        (
+            "late, then at once",
+            vec![(60, b"one ".to_vec()), (0, b"two".to_vec())],
+        ),
+        (
+            "within the start frame's wait",
+            vec![(2, b"one ".to_vec()), (3, b"two".to_vec())],
+        ),
+    ];
+    for (what, pieces) in cases {
+        let want: Vec<u8> = pieces.iter().flat_map(|(_, p)| p.clone()).collect();
+        let (c, out, err) = cli_with(
+            &e,
+            &["exec", "--", "sbx_1", "cat"],
+            Box::new(Pieces(pieces.into())),
+        );
+        assert_eq!((c, err.as_str()), (7, "err\n"), "{what}");
+        assert!(
+            out.as_bytes() == want,
+            "{what}: {} of {} bytes",
+            out.len(),
+            want.len()
+        );
+    }
+}
+
+/// A start frame longer than tungstenite's write buffer (128 KiB) is written in parts; the EOF still follows it.
+#[test]
+fn an_eof_follows_a_long_start_frame() {
+    let m = mock(|_, _, _| err(404, "not_found", "?"));
+    let arg = "x".repeat(300 << 10);
+    let (c, out, err) = cli(&env_for(&m.url()), &["exec", "--", "sbx_1", "true", &arg], b"");
+    assert_eq!((c, out.as_str(), err.as_str()), (7, "", "err\n"));
+    let start = m.calls().into_iter().find(|c| c.0 == "WS").unwrap().2;
+    assert_eq!(j(&start)["cmd"][5], json!(arg));
 }
 
 /// #77 #11: output the scrubbers still hold back is written out when the session ends without an exit code.
@@ -1875,5 +2264,713 @@ fn create_body_never_sends_persistent() {
         // `--isolated` keeps sending its lists (an upgraded daemon applies them; Step 6 orders daemon-first).
         assert_eq!(body.get("isolate_scrub_extra").is_some(), isolated, "{body}");
         assert_eq!(body.get("isolate_preserve").is_some(), isolated, "{body}");
+    }
+}
+
+// ---- v1.2 sizing ----
+
+#[test]
+fn describe_lists_the_v1_2_resources() {
+    let d = describe(false);
+    assert_eq!(
+        d["resources"],
+        json!({
+            "sizes": [
+                {"name": "micro", "vcpu": 1, "ram_gb": 1},
+                {"name": "small", "vcpu": 2, "ram_gb": 2},
+                {"name": "default", "vcpu": 2, "ram_gb": 2},
+                {"name": "medium", "vcpu": 4, "ram_gb": 8},
+                {"name": "large", "vcpu": 8, "ram_gb": 16},
+                {"name": "xlarge", "vcpu": 16, "ram_gb": 32}
+            ],
+            "max_vcpu": 16,
+            "max_ram_gb": 32,
+            "default_vcpu": 2,
+            "default_ram_gb": 2
+        })
+    );
+    // `thread` stays an accepted alias; every listed size is one `create` takes.
+    assert!(SIZES.contains(&"thread") && !LISTED_SIZES.contains(&"thread"));
+    assert!(LISTED_SIZES.iter().all(|s| SIZES.contains(s)));
+}
+
+/// The body `create <args>` posts to a mock home-sandboxd, through the real argument parser, with the `default_image`
+/// the credential names (if any).
+fn created(default_image: Option<&str>, args: &[&str]) -> Value {
+    let m = mock(|_, _, _| ok(json!({"id": "sbx-1", "state": "running"})));
+    let e = Env {
+        default_image: Ok(default_image.map(str::to_owned)),
+        ..env_for(&format!("http://{}", m.addr))
+    };
+    let mut all = vec!["create", "--thread", "t"];
+    all.extend(args);
+    let (code, out, _) = cli(&e, &all, b"");
+    assert_eq!(code, 0, "{args:?}: {out}");
+    let seen = m.seen.lock().unwrap();
+    let post = seen.iter().find(|r| r.0 == "POST").expect("a POST");
+    serde_json::from_str(&post.2).unwrap()
+}
+
+/// The plugin's ceiling is the one the API documents (which home-sandboxd's own tests hold to its `DISK_GIB`), and a
+/// daemon that refuses everything above it takes every size and every disk `--ram-gb` picks.
+#[test]
+fn no_size_asks_for_more_disk_than_the_daemon_takes() {
+    let yaml = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../api/openapi.yaml"));
+    let disk = yaml
+        .split("\n        disk_gib:\n")
+        .nth(1)
+        .expect("CreateRequest.disk_gib");
+    let max = disk.split("maximum: ").nth(1).and_then(|s| s.lines().next());
+    assert_eq!(max, Some("256"));
+    assert_eq!(MAX_DISK_GIB, 256);
+
+    let m = mock(|_, _, body| {
+        let b: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+        match b["disk_gib"].as_u64() {
+            Some(d) if !(4..=u64::from(MAX_DISK_GIB)).contains(&d) => {
+                let msg = format!("disk_gib={d} is out of range 4..=256");
+                err(400, "bad_request", &msg)
+            }
+            _ => ok(json!({"id": "sbx-1", "state": "running"})),
+        }
+    });
+    let e = env_for(&format!("http://{}", m.addr));
+    for size in SIZES {
+        let (code, out, _) = cli(
+            &e,
+            &["create", "--image", "b", "--thread", "t", "--size", size],
+            b"",
+        );
+        assert_eq!(code, 0, "{size}: {out}");
+    }
+    for gb in 1..=MAX_RAM_GB {
+        let gb = gb.to_string();
+        let (code, out, _) = cli(
+            &e,
+            &["create", "--image", "b", "--thread", "t", "--ram-gb", &gb],
+            b"",
+        );
+        assert_eq!(code, 0, "{gb}: {out}");
+    }
+    let sent: Vec<u64> = m
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.0 == "POST")
+        .filter_map(|r| serde_json::from_str::<Value>(&r.2).unwrap()["disk_gib"].as_u64())
+        .collect();
+    assert_eq!(sent.iter().max(), Some(&128), "{sent:?}");
+}
+
+/// A bigger size never has less of anything, and `--ram-gb` picks the disk of the largest size with no more RAM (from
+/// `medium` up; below it the daemon's default).
+#[test]
+fn sizes_grow_in_every_dimension_and_ram_picks_their_disk() {
+    let presets: Vec<(u32, u32, u32)> = LISTED_SIZES.iter().map(|s| preset(s).unwrap()).collect();
+    for (p, s) in presets.windows(2).zip(&LISTED_SIZES[1..]) {
+        assert!(
+            p[0].0 <= p[1].0 && p[0].1 <= p[1].1 && p[0].2 <= p[1].2,
+            "{s}: {p:?}"
+        );
+    }
+    for gb in 1..=MAX_RAM_GB {
+        let want = ["medium", "large", "xlarge"]
+            .into_iter()
+            .filter_map(preset)
+            .rfind(|p| p.1 <= gb * 1024)
+            .map(|p| p.2);
+        assert_eq!(disk_for(gb * 1024), want, "{gb}");
+    }
+}
+
+/// A daemon from before the 256 GiB ceiling refuses the 112 GiB `large` and the 128 GiB `xlarge`: `invalid_input`
+/// (exit 2), nothing retried, so the daemon is upgraded before the plugin (docs/pill-integration.md).
+#[test]
+fn a_daemon_with_the_old_ceiling_refuses_large_and_xlarge() {
+    let m = mock(|_, _, body| {
+        let b: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+        match b["disk_gib"].as_u64() {
+            Some(d) if d > 64 => {
+                let msg = format!("disk_gib={d} is out of range 4..=64");
+                err(400, "bad_request", &msg)
+            }
+            _ => ok(json!({"id": "sbx-1", "state": "running"})),
+        }
+    });
+    let e = env_for(&format!("http://{}", m.addr));
+    let create = |size: &str| {
+        cli(
+            &e,
+            &["create", "--image", "b", "--thread", "t", "--size", size],
+            b"",
+        )
+    };
+    assert_eq!(create("medium").0, 0);
+    for (size, disk) in [("large", 112), ("xlarge", 128)] {
+        let (code, out, _) = create(size);
+        assert_eq!(
+            (code, j(&out)["error"]["code"].as_str()),
+            (2, Some("invalid_input")),
+            "{size}: {out}"
+        );
+        assert!(
+            out.contains(&format!("disk_gib={disk} is out of range")),
+            "{size}: {out}"
+        );
+    }
+}
+
+#[test]
+fn create_sizing_flags_pick_the_size() {
+    let body = |image: &str, v: Value| {
+        let mut b = json!({"image": image, "thread": "t"});
+        b.as_object_mut().unwrap().extend(v.as_object().unwrap().clone());
+        b
+    };
+    let size = |c: u32, m: u32, d: u32| json!({"vcpu": c, "mem_mib": m, "disk_gib": d});
+    for (args, want) in [
+        // No flag: byte for byte what a v1.1 plugin sent.
+        (&["--image", "default"][..], body("generic", size(2, 2048, 16))),
+        (&["--image", "b"], body("b", json!({}))),
+        // What the hub sends for a heavy job that names no image: `--size` wins over `default`.
+        (
+            &["--image", "default", "--size", "xlarge"],
+            body("generic", size(16, 32768, 128)),
+        ),
+        (
+            &["--image", "b:default", "--size", "large"],
+            body("b", size(8, 16384, 112)),
+        ),
+        (
+            &["--image", "b", "--size", "medium"],
+            body("b", size(4, 8192, 32)),
+        ),
+        (
+            &["--image", "b", "--size", "thread"],
+            body("b", size(2, 2048, 16)),
+        ),
+        (
+            &["--image", "b:large", "--size", "large"],
+            body("b", size(8, 16384, 112)),
+        ),
+        // `--vcpu` / `--ram-gb` override the size's own; its disk stays.
+        (
+            &["--image", "b:large", "--vcpu", "16"],
+            body("b", size(16, 16384, 112)),
+        ),
+        (
+            &["--image", "b", "--size", "medium", "--ram-gb", "32"],
+            body("b", size(4, 32768, 32)),
+        ),
+        (
+            &["--image", "micro", "--vcpu", "3", "--ram-gb", "5"],
+            body("generic", size(3, 5120, 8)),
+        ),
+        // Without a size: only what was asked, and a disk to match the RAM.
+        (&["--image", "b", "--vcpu", "1"], body("b", json!({"vcpu": 1}))),
+        (
+            &["--image", "b", "--ram-gb", "7"],
+            body("b", json!({"mem_mib": 7168})),
+        ),
+        (
+            &["--image", "b", "--ram-gb", "8"],
+            body("b", json!({"mem_mib": 8192, "disk_gib": 32})),
+        ),
+        (
+            &["--image", "b", "--ram-gb", "15"],
+            body("b", json!({"mem_mib": 15360, "disk_gib": 32})),
+        ),
+        (
+            &["--image", "b", "--vcpu", "8", "--ram-gb", "16"],
+            body("b", size(8, 16384, 112)),
+        ),
+        // `default` asks for no size, so `--ram-gb` picks the disk there too, never below the preset's 16 GiB.
+        (
+            &["--image", "default", "--vcpu", "8", "--ram-gb", "32"],
+            body("generic", size(8, 32768, 128)),
+        ),
+        (
+            &["--image", "default", "--ram-gb", "4"],
+            body("generic", size(2, 4096, 16)),
+        ),
+        (
+            &["--image", "default", "--vcpu", "4"],
+            body("generic", size(4, 2048, 16)),
+        ),
+    ] {
+        assert_eq!(created(None, args), want, "{args:?}");
+    }
+}
+
+/// The raw body `create <args>` posts under a packed credential: what the hub gives the plugin, read as it reads it.
+fn posted(default_image: Option<&str>, args: &[&str]) -> String {
+    let m = mock(|_, _, _| ok(json!({"id": "sbx-1", "state": "running"})));
+    let url = format!("http://{}", m.addr);
+    let mut packed = json!({"url": url, "token": TOKEN});
+    if let Some(i) = default_image {
+        packed["default_image"] = json!(i);
+    }
+    let c = parse_credential(&packed.to_string(), None).unwrap();
+    let e = Env {
+        credential: Some(packed.to_string()),
+        token: Some(c.token),
+        default_image: c.default_image,
+        ..env_for(&c.url)
+    };
+    let mut all = vec!["create", "--thread", "t"];
+    all.extend(args);
+    let (code, out, _) = cli(&e, &all, b"");
+    assert_eq!(code, 0, "{args:?}: {out}");
+    let seen = m.seen.lock().unwrap();
+    seen.iter().find(|r| r.0 == "POST").expect("a POST").2.clone()
+}
+
+/// `job_start(sandbox: {})` sends only `--image default --thread <id>`: a thread host keeps its 2 / 2048 / 16 byte for
+/// byte, while a host whose credential names a `default_image` applies its own `SBX_DEFAULT_*` to all not asked.
+#[test]
+fn an_unsized_create_takes_the_hosts_defaults_only_with_a_default_image() {
+    assert_eq!(
+        posted(None, &["--image", "default"]),
+        r#"{"disk_gib":16,"image":"generic","mem_mib":2048,"thread":"t","vcpu":2}"#
+    );
+    assert_eq!(
+        posted(Some("heavy-ci"), &["--image", "default"]),
+        r#"{"image":"heavy-ci","thread":"t"}"#
+    );
+    let preset = |c: u32, m: u32, d: u32| json!({"vcpu": c, "mem_mib": m, "disk_gib": d});
+    // (arguments, the size sent without a `default_image`, the size sent with one)
+    for (args, without, with) in [
+        // Only what was asked; 112 GiB of disk from 16 GiB of RAM, 128 GiB from 32, never a step down from the
+        // host's default below that.
+        (
+            &["--ram-gb", "1"][..],
+            preset(2, 1024, 16),
+            json!({"mem_mib": 1024}),
+        ),
+        (&["--ram-gb", "8"], preset(2, 8192, 32), json!({"mem_mib": 8192})),
+        (
+            &["--ram-gb", "15"],
+            preset(2, 15360, 32),
+            json!({"mem_mib": 15360}),
+        ),
+        (
+            &["--ram-gb", "16"],
+            preset(2, 16384, 112),
+            json!({"mem_mib": 16384, "disk_gib": 112}),
+        ),
+        (
+            &["--ram-gb", "32"],
+            preset(2, 32768, 128),
+            json!({"mem_mib": 32768, "disk_gib": 128}),
+        ),
+        (&["--vcpu", "8"], preset(8, 2048, 16), json!({"vcpu": 8})),
+        (
+            &["--vcpu", "8", "--ram-gb", "12"],
+            preset(8, 12288, 32),
+            json!({"vcpu": 8, "mem_mib": 12288}),
+        ),
+        // A size that was asked is that size on every host, `default` too.
+        (&["--size", "default"], preset(2, 2048, 16), preset(2, 2048, 16)),
+        (&["--size", "medium"], preset(4, 8192, 32), preset(4, 8192, 32)),
+        (&["--size", "large"], preset(8, 16384, 112), preset(8, 16384, 112)),
+        (
+            &["--size", "xlarge"],
+            preset(16, 32768, 128),
+            preset(16, 32768, 128),
+        ),
+        (
+            &["--size", "large", "--ram-gb", "8"],
+            preset(8, 8192, 112),
+            preset(8, 8192, 112),
+        ),
+    ] {
+        let mut all = vec!["--image", "default"];
+        all.extend(args);
+        for (default_image, base, size) in
+            [(None, "generic", &without), (Some("heavy-ci"), "heavy-ci", &with)]
+        {
+            let mut want = json!({"image": base, "thread": "t"});
+            want.as_object_mut()
+                .unwrap()
+                .extend(size.as_object().unwrap().clone());
+            assert_eq!(created(default_image, &all), want, "{default_image:?} {args:?}");
+        }
+    }
+    // The same disk rule for a base named without a size (`pill-rust` or `heavy-ci` itself on a heavy-job host).
+    for (gb, disk) in [
+        ("7", None),
+        ("8", None),
+        ("15", None),
+        ("16", Some(112)),
+        ("31", Some(112)),
+        ("32", Some(128)),
+    ] {
+        let body = created(Some("heavy-ci"), &["--image", "pill-rust", "--ram-gb", gb]);
+        assert_eq!(body["image"], "pill-rust");
+        assert_eq!(body.get("disk_gib").and_then(Value::as_u64), disk, "{gb}: {body}");
+        assert!(body.get("vcpu").is_none(), "{gb}: {body}");
+    }
+    // A size in the image is a size asked.
+    assert_eq!(
+        created(Some("heavy-ci"), &["--image", "xlarge"]),
+        json!({"image": "heavy-ci", "thread": "t", "vcpu": 16, "mem_mib": 32768, "disk_gib": 128})
+    );
+    assert_eq!(
+        created(Some("heavy-ci"), &["--image", "small"]),
+        json!({"image": "heavy-ci", "thread": "t", "vcpu": 2, "mem_mib": 2048, "disk_gib": 16})
+    );
+}
+
+#[test]
+fn create_from_a_warm_base_takes_cpu_and_ram_only() {
+    for (args, want) in [
+        (&["--image", "default"][..], json!({})),
+        (&["--image", "default", "--size", "default"], json!({})),
+        (
+            &["--image", "default", "--size", "xlarge"],
+            json!({"vcpu": 16, "mem_mib": 32768}),
+        ),
+        (&["--image", "default", "--vcpu", "6"], json!({"vcpu": 6})),
+        (
+            &["--image", "default", "--ram-gb", "32"],
+            json!({"mem_mib": 32768}),
+        ),
+        (
+            &[
+                "--image", "default", "--size", "large", "--vcpu", "4", "--ram-gb", "24",
+            ],
+            json!({"vcpu": 4, "mem_mib": 24576}),
+        ),
+    ] {
+        let mut all = vec!["--from", "warm"];
+        all.extend(args);
+        let mut b = json!({"image": "warm", "thread": "t", "warm_only": true});
+        b.as_object_mut()
+            .unwrap()
+            .extend(want.as_object().unwrap().clone());
+        // A `default_image` never replaces the warm base.
+        assert_eq!(created(Some("heavy-ci"), &all), b, "{args:?}");
+    }
+}
+
+#[test]
+fn create_refuses_bad_and_conflicting_sizes() {
+    // Refused before any request: nothing listens there.
+    let e = env_for("http://127.0.0.1:1");
+    for args in [
+        &["--image", "b", "--size", "huge"][..],
+        &["--image", "b", "--size", ""],
+        &["--image", "b", "--size", "XLARGE"],
+        &["--image", "b", "--vcpu", "0"],
+        &["--image", "b", "--vcpu", "17"],
+        &["--image", "b", "--vcpu", "-1"],
+        &["--image", "b", "--vcpu", "+2"],
+        &["--image", "b", "--vcpu", "2.5"],
+        &["--image", "b", "--vcpu", ""],
+        &["--image", "b", "--vcpu", "99999999999"],
+        &["--image", "b", "--ram-gb", "0"],
+        &["--image", "b", "--ram-gb", "33"],
+        &["--image", "b", "--ram-gb", "-8"],
+        &["--image", "b", "--ram-gb", "+8"],
+        &["--image", "b", "--ram-gb", "8G"],
+        &["--image", "b", "--ram-gb", " 8"],
+        // Two sizes at once.
+        &["--image", "b:large", "--size", "xlarge"],
+        &["--image", "xlarge", "--size", "large"],
+        &["--image", "xlarge", "--size", "default"],
+        &["--image", "b:large", "--size", "xlarge", "--from", "warm"],
+    ] {
+        let mut all = vec!["create", "--thread", "t"];
+        all.extend(args);
+        let (code, out, _) = cli(&e, &all, b"");
+        assert_eq!(
+            (code, j(&out)["error"]["code"].as_str()),
+            (2, Some("invalid_input")),
+            "{args:?}: {out}"
+        );
+    }
+    let twice = [
+        "create", "--thread", "t", "--image", "b", "--size", "large", "--size", "large",
+    ];
+    let (code, out, _) = cli(&e, &twice, b"");
+    assert_eq!((code, j(&out)["error"]["code"].as_str()), (2, Some("bad_args")));
+}
+
+#[test]
+fn a_default_image_replaces_generic_only_where_no_base_is_named() {
+    for (args, image) in [
+        (&["--image", "default"][..], "heavy-ci"),
+        (&["--image", "default", "--size", "xlarge"], "heavy-ci"),
+        (&["--image", "xlarge"], "heavy-ci"),
+        (&["--image", "generic"], "generic"),
+        (&["--image", "pill-rust:large"], "pill-rust"),
+    ] {
+        assert_eq!(created(Some("heavy-ci"), args)["image"], image, "{args:?}");
+    }
+    let of = |v: Value| parse_credential(&v.to_string(), None).unwrap().default_image;
+    assert_eq!(
+        of(json!({"token": "t", "default_image": "heavy-ci"})),
+        Ok(Some("heavy-ci".into()))
+    );
+    // Named, even if it is the usual base: such a host's own default sizes apply.
+    assert_eq!(
+        of(json!({"token": "t", "default_image": "generic"})),
+        Ok(Some("generic".into()))
+    );
+    for absent in [
+        json!({"token": "t"}),
+        json!({"token": "t", "default_image": ""}),
+        json!({"token": "t", "default_image": null}),
+    ] {
+        assert_eq!(of(absent), Ok(None));
+    }
+    for bad in [
+        json!("Heavy"),
+        json!("a/b"),
+        json!("heavy-ci:xlarge"),
+        json!(" heavy-ci"),
+        json!("-x"),
+        json!("a".repeat(65)),
+        json!(7),
+        json!(["a"]),
+    ] {
+        let v = json!({"token": "t0ken-secret", "default_image": bad});
+        let c = parse_credential(&v.to_string(), None).unwrap();
+        // The token is still known (so still redacted), and the reason repeats nothing of the credential.
+        assert_eq!(c.token, "t0ken-secret");
+        let why = c.default_image.unwrap_err();
+        assert!(!why.contains("t0ken"), "{why}");
+        let e = Env {
+            default_image: Err(why),
+            ..env_for("http://127.0.0.1:1")
+        };
+        for args in [&["count"][..], &["create", "--thread", "t", "--image", "default"]] {
+            let (code, out, _) = cli(&e, args, b"");
+            assert_eq!(
+                (code, j(&out)["error"]["code"].as_str()),
+                (1, Some("bad_credential")),
+                "{bad} {args:?}"
+            );
+        }
+        assert_eq!(cli(&e, &["describe"], b"").0, 0, "describe needs no credential");
+    }
+}
+
+// ---- the provider's own settings: connect timeout and default image ----
+
+#[test]
+fn the_connect_timeout_is_350_ms_unless_the_environment_gives_another() {
+    let ms = Duration::from_millis;
+    assert_eq!(http::CONNECT_TIMEOUT, ms(350));
+    assert_eq!(http::MAX_CONNECT_TIMEOUT, ms(5000));
+    for (raw, want) in [
+        (None, 350),
+        // Lowered, raised for a host across a WAN, and clamped.
+        (Some("100"), 100),
+        (Some("1"), 1),
+        (Some("3000"), 3000),
+        (Some(" 3000\n"), 3000),
+        (Some("5000"), 5000),
+        (Some("5001"), 5000),
+        (Some("99999"), 5000),
+        (Some("18446744073709551615"), 5000),
+        // Never zero, and nothing invalid is guessed at.
+        (Some(""), 350),
+        (Some("  "), 350),
+        (Some("0"), 350),
+        (Some("000"), 350),
+        (Some("-1"), 350),
+        (Some("3s"), 350),
+        (Some("1.5"), 350),
+        (Some("fast"), 350),
+        (Some("18446744073709551616"), 350),
+    ] {
+        assert_eq!(connect_timeout(raw), ms(want), "{raw:?}");
+    }
+    // What the environment gives is what the client connects with.
+    let e = Env {
+        connect: connect_timeout(Some("3000")),
+        ..env_for("http://127.0.0.1:1")
+    };
+    assert_eq!(e.api().unwrap().connect, ms(3000));
+}
+
+/// A listener whose accept queue is full: the kernel drops every further SYN, so a connect to it hangs until its own
+/// timeout, as one to a host behind a dead route does. The streams keep the queue full.
+fn full_listener() -> (TcpListener, SocketAddr, Vec<TcpStream>) {
+    use std::os::fd::AsRawFd;
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    // SAFETY: `listen` on a socket this function owns and that already listens: it only shrinks the queue.
+    assert_eq!(unsafe { libc::listen(l.as_raw_fd(), 0) }, 0);
+    let mut held = Vec::new();
+    while let Ok(s) = TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
+        held.push(s);
+        assert!(held.len() < 64, "the accept queue never filled");
+    }
+    (l, addr, held)
+}
+
+#[test]
+fn a_request_never_connects_for_longer_than_it_may_take() {
+    let ms = Duration::from_millis;
+    let (_l, addr, _held) = full_listener();
+    let mut api = Api::new(&format!("http://{addr}"), TOKEN).unwrap();
+    assert_eq!(api.connect, http::CONNECT_TIMEOUT);
+    // (the connect timeout, the request's time, what the connect gets)
+    for (connect, within, want) in [(3000, 200, 200), (200, 3000, 200), (3000, 0, 1)] {
+        api.connect = ms(connect);
+        let t = Instant::now();
+        let e = api
+            .call("GET", "/v1/sandboxes/count", None, ms(within))
+            .unwrap_err();
+        let took = t.elapsed();
+        assert!(
+            took >= ms(want) && took < ms(want + 1000),
+            "{connect}/{within}: {took:?}"
+        );
+        // Still `unavailable` to Pill, and the message says the time it really had.
+        let ApiError::Network(m) = &e else {
+            panic!("{connect}/{within}: {e:?}")
+        };
+        assert!(
+            m.ends_with(&format!("within {want} ms")),
+            "{connect}/{within}: {m}"
+        );
+        assert_eq!(Fail::from(e).code, "unavailable");
+    }
+    // `connect` (the exec WebSocket) takes the whole connect timeout, `connect_within` what it is given; zero is not
+    // passed on to std, which would refuse it as an invalid argument.
+    api.connect = ms(200);
+    let said = |r: Result<TcpStream, ApiError>| r.unwrap_err().to_string();
+    assert!(said(api.connect()).ends_with("within 200 ms"));
+    assert!(said(api.connect_within(ms(50))).ends_with("within 50 ms"));
+    assert!(said(api.connect_within(Duration::ZERO)).ends_with("within 1 ms"));
+}
+
+/// A connect that used up the request's whole time sends nothing: the daemon must not start what nobody waits for.
+#[test]
+fn a_request_whose_time_the_connect_used_up_is_not_sent() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let api = Api::new(&format!("http://{}", l.local_addr().unwrap()), TOKEN).unwrap();
+    let e = api
+        .call("POST", "/v1/sandboxes", Some(&json!({})), Duration::ZERO)
+        .unwrap_err();
+    let ApiError::Network(m) = &e else { panic!("{e:?}") };
+    assert!(m.ends_with("it was not sent"), "{m}");
+    let mut got = Vec::new();
+    std::io::Read::read_to_end(&mut l.accept().unwrap().0, &mut got).unwrap();
+    assert!(got.is_empty(), "{}", String::from_utf8_lossy(&got));
+}
+
+/// A connect that only gets through after a while (here once the queue empties and the kernel sends the SYN again) uses
+/// up the request's time: a daemon that then never answers gets what is left, not the whole time again.
+#[test]
+fn a_slow_connect_comes_off_the_requests_time() {
+    let (l, addr, held) = full_listener();
+    let accept = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        let mut open = Vec::new();
+        for _ in 0..=held.len() {
+            open.push(l.accept());
+        }
+        std::thread::sleep(Duration::from_secs(3));
+    });
+    let mut api = Api::new(&format!("http://{addr}"), TOKEN).unwrap();
+    api.connect = http::MAX_CONNECT_TIMEOUT;
+    let within = Duration::from_millis(2000);
+    let t = Instant::now();
+    let e = api.call("GET", "/v1/sandboxes/count", None, within).unwrap_err();
+    let took = t.elapsed();
+    assert!(
+        matches!(e, ApiError::Timeout(_)),
+        "connected, then no answer: {e:?}"
+    );
+    assert!(took < within + Duration::from_millis(700), "{took:?}");
+    accept.join().unwrap();
+}
+
+#[test]
+fn the_environment_names_a_default_image_only_where_the_credential_does_not() {
+    let some = |s: &str| Ok(Some(s.to_string()));
+    for (raw, want) in [
+        (None, Ok(None)),
+        (Some(""), Ok(None)),
+        (Some("  "), Ok(None)),
+        (Some("heavy-ci"), some("heavy-ci")),
+        (Some(" heavy-ci\n"), some("heavy-ci")),
+        (Some("generic"), some("generic")),
+    ] {
+        assert_eq!(default_image_or(Ok(None), raw), want, "{raw:?}");
+    }
+    // The credential's own wins, over a valid and an invalid variable; its invalid one is not papered over.
+    for raw in [None, Some("generic"), Some("Not A Base")] {
+        assert_eq!(
+            default_image_or(some("heavy-ci"), raw),
+            some("heavy-ci"),
+            "{raw:?}"
+        );
+        let bad = Err("the credential's".to_string());
+        assert_eq!(default_image_or(bad.clone(), raw), bad, "{raw:?}");
+    }
+    let long = "a".repeat(65);
+    for bad in [
+        "Heavy",
+        "a/b",
+        "heavy-ci:xlarge",
+        "heavy ci",
+        "-xy",
+        "../etc",
+        &long,
+    ] {
+        let why = default_image_or(Ok(None), Some(bad)).unwrap_err();
+        assert!(
+            why.contains(DEFAULT_IMAGE_VAR) && !why.contains(bad),
+            "names the variable, not its value: {why}"
+        );
+        let e = Env {
+            default_image: Err(why),
+            ..env_for("http://127.0.0.1:1")
+        };
+        // Fails closed with the token still known, so still scrubbed (`cli` checks every output for it).
+        assert_eq!(e.secrets(), [TOKEN, TOKEN]);
+        for args in [&["count"][..], &["create", "--thread", "t", "--image", "default"]] {
+            let (code, out, _) = cli(&e, args, b"");
+            assert_eq!(
+                (code, j(&out)["error"]["code"].as_str()),
+                (1, Some("bad_credential")),
+                "{bad} {args:?}"
+            );
+        }
+        let (code, out, _) = cli(&e, &[TOKEN], b"");
+        assert_eq!(code, 2);
+        assert!(out.contains("[redacted]"), "{out}");
+    }
+}
+
+/// The variable's image is a `default_image` like the credential's: an unsized create leaves the size to the daemon's
+/// `SBX_DEFAULT_*`, a size that was asked is sent, and it is no secret.
+#[test]
+fn an_unsized_create_under_the_environments_default_image_leaves_the_size_to_the_daemon() {
+    for image in ["heavy-ci", "generic"] {
+        let named = default_image_or(Ok(None), Some(image)).unwrap();
+        assert_eq!(
+            created(named.as_deref(), &["--image", "default"]),
+            json!({"image": image, "thread": "t"})
+        );
+        assert_eq!(
+            created(named.as_deref(), &["--image", "default", "--size", "large"]),
+            json!({"image": image, "thread": "t", "vcpu": 8, "mem_mib": 16384, "disk_gib": 112})
+        );
+        assert_eq!(
+            created(named.as_deref(), &["--image", "pill-rust"]),
+            json!({"image": "pill-rust", "thread": "t"})
+        );
+        let e = Env {
+            default_image: Ok(named),
+            ..env_for("http://127.0.0.1:1")
+        };
+        assert!(!e.secrets().iter().any(|s| s == image));
     }
 }

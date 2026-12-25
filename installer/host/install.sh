@@ -405,6 +405,19 @@ existing_ancestor() {
   while [ ! -e "$p" ]; do p=$(dirname "$p"); done
   printf '%s\n' "$p"
 }
+# The daemon does not start without Landlock (SBX_VMM_LANDLOCK=enforce, the default). Kernels since 5.13 have it, but a
+# custom lsm= boot parameter can leave it out. $1: the kernel's list of active LSMs; $2: SBX_VMM_LANDLOCK of a kept daemon.env.
+check_landlock() {
+  if ! lsms=$(cat "$1" 2>/dev/null) || [ -z "$lsms" ]; then
+    warn "cannot read $1: not checked whether this kernel runs Landlock (home-sandboxd --check-config will)"
+    return 0
+  fi
+  case ,$lsms, in *,landlock,*) pf_ok "Landlock"; return 0 ;; esac
+  case $2 in
+    best-effort | off) warn "Landlock is not active (LSMs: $lsms): sandboxes run without it, as SBX_VMM_LANDLOCK=$2 allows" ;;
+    *) pf "Landlock is not active (LSMs: $lsms): add landlock to the lsm= boot parameter (or CONFIG_LSM) and reboot" ;;
+  esac
+}
 preflight() {
   if [ -n "$R" ]; then log "preflight: skipped (--root $R)"; return 0; fi
   [ "$(uname -s)" = Linux ] && pf_ok "Linux" || pf "not Linux ($(uname -s))"
@@ -414,6 +427,9 @@ preflight() {
   kmin=${krest%%.*}
   case $kmaj$kmin in *[!0-9]*) kmaj=0 kmin=0 ;; esac
   if [ "$kmaj" -gt 6 ] || { [ "$kmaj" -eq 6 ] && [ "$kmin" -ge 1 ]; }; then pf_ok "kernel $kv"; else pf "kernel $kv is older than 6.1"; fi
+  ll=""
+  [ "$REINIT" = 1 ] || ll=$(kv "$ETC/daemon.env" SBX_VMM_LANDLOCK)
+  check_landlock /sys/kernel/security/lsm "$ll"
   if [ -c /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
     pf_ok "/dev/kvm"
   else

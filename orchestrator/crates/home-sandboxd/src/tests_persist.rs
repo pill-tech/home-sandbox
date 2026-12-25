@@ -110,6 +110,7 @@ fn put_row(e: &Env, n: u64, state: &str, persistent: bool, age: i64) -> String {
         needs_fsck: false,
         name: None,
         labels: BTreeMap::new(),
+        scrub_targets: String::new(),
     };
     e.mgr.db().insert(&r).unwrap();
     e.mgr.db().set_updated_at(&id, now() - age).unwrap();
@@ -208,7 +209,7 @@ async fn ttl_reap_and_tier2_eviction_skip_persistent_rows() {
         .collect();
     assert_eq!(cands, std::slice::from_ref(&s));
     assert!(
-        !e.mgr.db().expire_and_destroy(&p).unwrap(),
+        !e.mgr.db().expire_and_destroy(&p, None).unwrap(),
         "never a persistent row"
     );
     e.mgr.watchdog_tick().await;
@@ -353,6 +354,7 @@ fn prow(id: &str, state: &str, persistent: bool, needs_fsck: bool) -> Row {
         needs_fsck,
         name: None,
         labels: BTreeMap::new(),
+        scrub_targets: String::new(),
     }
 }
 
@@ -558,10 +560,8 @@ fn fsck_stub() -> (tempfile::TempDir, PathBuf) {
 }
 
 fn set_stub(p: &Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = p.with_extension("new");
-    std::fs::write(&tmp, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_script(&tmp, body);
     std::fs::rename(&tmp, p).unwrap();
 }
 
@@ -931,7 +931,7 @@ async fn a_second_e2fsck_timeout_in_a_row_is_final() {
         }
         assert_eq!(launches(&e), n);
         assert_eq!(e.mgr.fsck_timeouts_remembered(), usize::from(persistent));
-        e.mgr.destroy_with(&id, true).await.unwrap();
+        e.mgr.destroy_with(&id, true, None).await.unwrap();
         assert_eq!(e.mgr.fsck_timeouts_remembered(), 0, "forgotten with its sandbox");
     }
 }
@@ -1412,7 +1412,7 @@ fn legacy_db_migrates_losslessly_and_idempotently() {
     dup.name = Some("dev".into());
     let e = db.insert(&dup).unwrap_err();
     assert!(e.starts_with(crate::db::NAME_CONFLICT), "{e}");
-    db.release(&n.id, "destroyed").unwrap();
+    db.release(&n.id, "destroyed", None).unwrap();
     assert_eq!(db.id_by_name("dev").unwrap(), None, "freed by the destroy");
     db.insert(&dup).unwrap();
 }
@@ -1645,9 +1645,14 @@ async fn persistent_resumes_from_the_store_after_its_alias_moves_or_goes() {
     let tmp = e.cfg.bases_dir.join(".smoke-docker.erofs.new");
     std::fs::write(&tmp, b"erofs v2").unwrap();
     std::fs::rename(&tmp, &alias).unwrap();
-    let (s, v) = call(&e.app, "POST", &format!("/v1/sandboxes/{q}/resume"), None).await;
-    assert_eq!((s, err(&v)), (StatusCode::CONFLICT, "snapshot_expired"), "{v}");
     let pinned = e.cfg.bases_dir.join(format!(".store/{sha}.erofs"));
+    // An ephemeral one resumes from the store too, when the image it booted is there.
+    let (s, v) = call(&e.app, "POST", &format!("/v1/sandboxes/{q}/resume"), None).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    wait_state(&e, &q, "running").await;
+    let spec = e.backend.launched.lock().unwrap().last().cloned().unwrap();
+    assert_eq!((spec.id.as_str(), &spec.rootfs), (q.as_str(), &pinned));
+    kill(&e, &q).await;
     for round in ["moved", "deleted"] {
         let (s, v) = call(&e.app, "POST", &format!("/v1/sandboxes/{p}/resume"), None).await;
         assert_eq!(s, StatusCode::ACCEPTED, "{round}: {v}");
@@ -2048,6 +2053,7 @@ fn names_and_labels_validation() {
         "sbx_0123456789abcdef",
         "sbx_x",
         "count",
+        "bulk-kill",
         "Dev",
         "-x",
         ".x",

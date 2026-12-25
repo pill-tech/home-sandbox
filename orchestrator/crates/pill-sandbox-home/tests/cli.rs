@@ -54,6 +54,222 @@ fn describe_is_offline_and_fast() {
     );
     assert_eq!(d["fields"].as_object().unwrap().len(), 8);
     assert_eq!(d["capabilities"]["closed_inbound"].as_str(), Some("home-only"));
+    assert_eq!(d["resources"]["max_vcpu"].as_u64(), Some(16));
+}
+
+/// `PILL_SANDBOX_HOME_HEAVY_ONLY`: `1` or `true` turns endpoints and warm bases off in `describe`, and nothing else.
+#[test]
+fn a_heavy_only_provider_describes_no_endpoints_and_no_warm_bases() {
+    let describe = |extra: &[(&str, &str)]| {
+        let (code, out, err, _) = run(&["describe"], None, extra);
+        assert_eq!((code, err.as_str()), (0, ""), "{extra:?}");
+        json(&out)
+    };
+    let plain = describe(&[]);
+    assert_eq!(plain["capabilities"]["endpoint"], true);
+    assert_eq!(plain["capabilities"]["endpoint_revoke"], true);
+    assert_eq!(plain["fields"]["warm_bases"], true);
+    let mut heavy = plain.clone();
+    heavy["capabilities"]["endpoint"] = false.into();
+    heavy["capabilities"]["endpoint_revoke"] = false.into();
+    heavy["fields"]["warm_bases"] = false.into();
+    for on in ["1", "true", "TRUE", " True "] {
+        assert_eq!(describe(&[("PILL_SANDBOX_HOME_HEAVY_ONLY", on)]), heavy, "{on:?}");
+    }
+    for off in ["", " ", "0", "false", "no", "2"] {
+        assert_eq!(
+            describe(&[("PILL_SANDBOX_HOME_HEAVY_ONLY", off)]),
+            plain,
+            "{off:?}"
+        );
+    }
+}
+
+/// A daemon that gives every warm base and endpoint request a good answer, and the request lines it got, in order.
+fn warm_and_endpoint_mock() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut r = BufReader::new(s);
+            let (mut request, mut length) = (String::new(), 0);
+            let _ = r.read_line(&mut request);
+            loop {
+                let mut h = String::new();
+                if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                    break;
+                }
+                if let Some(n) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+            }
+            let _ = r.read_exact(&mut vec![0; length]);
+            let request = request.trim_end().trim_end_matches(" HTTP/1.1").to_owned();
+            let answer = match request.split(['?', ' ']).collect::<Vec<_>>()[..] {
+                ["GET", ..] => r#"{"bases":[],"next":null}"#,
+                ["DELETE", path, ..] if path.contains("/endpoints/") => {
+                    r#"{"port":3000,"public":true,"revoked":true,"was_open":true}"#
+                }
+                ["DELETE", ..] => r#"{"existed":true}"#,
+                [_, "/v1/warm-bases", ..] => r#"{"name":"x","state":"running"}"#,
+                _ => r#"{"url":"https://h.test/?_token=k3y","private":true,"public":false}"#,
+            };
+            log.lock().unwrap().push(request);
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", answer.len());
+            let _ = r.get_mut().write_all(format!("{head}{answer}").as_bytes());
+        }
+    });
+    (url, seen)
+}
+
+/// What a heavy-only provider does not declare it does not do either: `warm`, `endpoint` and `endpoint-revoke` are `unsupported` (exit 3),
+/// whatever their arguments, and nothing reaches the daemon. Without the variable they work.
+#[test]
+fn a_heavy_only_provider_refuses_warm_bases_and_endpoints_before_any_request() {
+    const VAR: &str = "PILL_SANDBOX_HOME_HEAVY_ONLY";
+    let (url, seen) = warm_and_endpoint_mock();
+    let packed = format!(r#"{{"url":"{url}","token":"{TOKEN}"}}"#);
+    let commands: [(&[&str], &str); 5] = [
+        (&["warm", "list"], "GET /v1/warm-bases"),
+        (
+            &["warm", "save", "--name", "x", "--", "sbx_1"],
+            "POST /v1/warm-bases",
+        ),
+        (&["warm", "delete", "--name", "x"], "DELETE /v1/warm-bases/x"),
+        (
+            &["endpoint", "--port", "3000", "--", "sbx_1"],
+            "POST /v1/sandboxes/sbx_1/endpoints",
+        ),
+        (
+            &["endpoint-revoke", "--public", "--", "sbx_1", "--port", "3000"],
+            "DELETE /v1/sandboxes/sbx_1/endpoints/3000?public=true",
+        ),
+    ];
+    let bad: [&[&str]; 5] = [
+        &["warm"],
+        &["warm", "frobnicate"],
+        &["endpoint"],
+        &["endpoint-revoke"],
+        &["endpoint-revoke", "--", "sbx_1", "--port", "+80", "--nope"],
+    ];
+    for on in ["1", "true"] {
+        for args in commands.iter().map(|(a, _)| *a).chain(bad) {
+            for secret in [Some(packed.as_str()), None] {
+                let (code, out, _, _) = run(args, secret, &[(VAR, on)]);
+                assert_eq!(
+                    (code, json(&out)["error"]["code"].as_str()),
+                    (3, Some("unsupported")),
+                    "{args:?} {out}"
+                );
+            }
+        }
+    }
+    assert_eq!(*seen.lock().unwrap(), [""; 0], "sent to the daemon");
+    for extra in [&[][..], &[(VAR, "0")]] {
+        for (args, request) in commands {
+            let (code, out, err, _) = run(args, Some(&packed), extra);
+            assert_eq!(code, 0, "{args:?} {extra:?}: {out} {err}");
+            let got = std::mem::take(&mut *seen.lock().unwrap());
+            assert!(got.len() == 1 && got[0].starts_with(request), "{args:?}: {got:?}");
+        }
+    }
+}
+
+/// A packed credential with a `default_image`: a bad one is `bad_credential`, and neither the credential nor its token
+/// is ever printed, even when an argument repeats the token.
+#[test]
+fn a_packed_default_image_keeps_the_secret_scrubbed() {
+    for (image, want) in [("heavy-ci", "unavailable"), ("Not A Base", "bad_credential")] {
+        let packed = format!(r#"{{"url":"http://127.0.0.1:9","token":"{TOKEN}","default_image":"{image}"}}"#);
+        let (code, out, err, _) = run(&["count"], Some(&packed), &[]);
+        assert_eq!(
+            (code, json(&out)["error"]["code"].as_str()),
+            (1, Some(want)),
+            "{image}"
+        );
+        assert!(!out.contains(TOKEN) && !err.contains(TOKEN));
+        let (code, out, err, _) = run(&[TOKEN], Some(&packed), &[]);
+        assert_eq!(code, 2);
+        assert!(
+            out.contains("[redacted]") && !out.contains(TOKEN) && !err.contains(TOKEN),
+            "{out}"
+        );
+    }
+}
+
+/// The raw body one `create --image default` posts, with `extra` in the environment: the daemon answers `running`.
+fn created(credential: impl Fn(&str) -> String, extra: &[(&str, &str)]) -> String {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    let daemon = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let (mut got, mut buf) = (Vec::new(), [0u8; 4096]);
+        let body = loop {
+            let n = s.read(&mut buf).unwrap();
+            assert!(n > 0, "the request ended early");
+            got.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&got).into_owned();
+            // The body is one JSON object: all of it is here once it parses.
+            if let Some((_, body)) = text.split_once("\r\n\r\n") {
+                if serde_json::from_str::<Value>(body).is_ok() {
+                    break body.to_owned();
+                }
+            }
+        };
+        let answer = r#"{"id":"sbx-1","state":"running"}"#;
+        let head = format!("HTTP/1.1 201 Created\r\nContent-Length: {}\r\n\r\n", answer.len());
+        s.write_all(format!("{head}{answer}").as_bytes()).unwrap();
+        body
+    });
+    let mut env = vec![("HOME_SANDBOX_URL", url.as_str())];
+    env.extend(extra);
+    let args = ["create", "--image", "default", "--thread", "t"];
+    let (code, out, err, _) = run(&args, Some(&credential(&url)), &env);
+    assert_eq!(code, 0, "{out} {err}");
+    daemon.join().unwrap()
+}
+
+/// `PILL_SANDBOX_HOME_DEFAULT_IMAGE` as the process reads it: the `default_image` of a credential that names none.
+#[test]
+fn the_environment_names_the_default_image_a_credential_does_not() {
+    const VAR: &str = "PILL_SANDBOX_HOME_DEFAULT_IMAGE";
+    let bare = |_: &str| TOKEN.to_string();
+    let packed = |url: &str| format!(r#"{{"url":"{url}","token":"{TOKEN}"}}"#);
+    let names = |url: &str| format!(r#"{{"url":"{url}","token":"{TOKEN}","default_image":"pill-rust"}}"#);
+    let unsized_heavy = r#"{"image":"heavy-ci","thread":"t"}"#;
+    assert_eq!(created(bare, &[(VAR, "heavy-ci")]), unsized_heavy);
+    assert_eq!(created(packed, &[(VAR, " heavy-ci ")]), unsized_heavy);
+    // Unset or empty: a thread host's body, byte for byte.
+    let thread_host = r#"{"disk_gib":16,"image":"generic","mem_mib":2048,"thread":"t","vcpu":2}"#;
+    assert_eq!(created(packed, &[]), thread_host);
+    assert_eq!(created(packed, &[(VAR, "")]), thread_host);
+    // The credential's own wins, over an invalid variable too.
+    for other in ["heavy-ci", "Not A Base"] {
+        assert_eq!(
+            created(names, &[(VAR, other)]),
+            r#"{"image":"pill-rust","thread":"t"}"#
+        );
+    }
+    // Invalid where it counts: refused before any request, with the secret scrubbed.
+    let secret = packed("http://127.0.0.1:9");
+    let (code, out, err, _) = run(&["count"], Some(&secret), &[(VAR, "Not A Base")]);
+    assert_eq!(
+        (code, json(&out)["error"]["code"].as_str()),
+        (1, Some("bad_credential"))
+    );
+    assert!(!out.contains(TOKEN) && !err.contains(TOKEN));
+    let (code, out, err, _) = run(&[TOKEN], Some(&secret), &[(VAR, "Not A Base")]);
+    assert_eq!(code, 2);
+    assert!(
+        out.contains("[redacted]") && !out.contains(TOKEN) && !err.contains(TOKEN),
+        "{out}"
+    );
 }
 
 #[test]
@@ -87,6 +303,60 @@ fn an_unreachable_host_is_refused_within_half_a_second() {
             "{url}"
         );
     }
+}
+
+/// `PILL_SANDBOX_HOME_CONNECT_MS` as the process reads it: `0` and nonsense keep the fast default (never std's error for
+/// a zero timeout), and a host that refuses is refused at once however long the timeout.
+#[test]
+fn a_bad_connect_timeout_keeps_the_fast_default() {
+    for (url, ms) in [
+        ("http://192.0.2.1:7420", "0"),
+        ("http://192.0.2.1:7420", "soon"),
+        ("http://127.0.0.1:9", "3000"),
+    ] {
+        let packed = format!(r#"{{"url":"{url}","token":"{TOKEN}"}}"#);
+        let (code, out, _, took) = run(&["count"], Some(&packed), &[("PILL_SANDBOX_HOME_CONNECT_MS", ms)]);
+        assert!(took < Duration::from_millis(500), "{url} {ms}: {took:?}");
+        let v = json(&out);
+        assert_eq!(
+            (code, v["error"]["code"].as_str()),
+            (1, Some("unavailable")),
+            "{url} {ms}"
+        );
+        assert!(!out.contains("within 0 ms") && !out.contains("invalid"), "{out}");
+    }
+}
+
+/// The variable raises the timeout in the process too: a host that takes no connection (its accept queue is full, so the
+/// kernel drops the SYN) is waited for that long, not 350 ms.
+#[test]
+fn the_environment_raises_the_connect_timeout() {
+    use std::os::fd::AsRawFd;
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    // SAFETY: `listen` on a socket this test owns and that already listens: it only shrinks the queue.
+    assert_eq!(unsafe { libc::listen(l.as_raw_fd(), 0) }, 0);
+    let mut held = Vec::new();
+    while let Ok(s) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
+        held.push(s);
+        assert!(held.len() < 64, "the accept queue never filled");
+    }
+    let packed = format!(r#"{{"url":"http://{addr}","token":"{TOKEN}"}}"#);
+    let (code, out, _, took) = run(
+        &["count"],
+        Some(&packed),
+        &[("PILL_SANDBOX_HOME_CONNECT_MS", "1200")],
+    );
+    let v = json(&out);
+    assert_eq!((code, v["error"]["code"].as_str()), (1, Some("unavailable")));
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("within 1200 ms"),
+        "{out}"
+    );
+    assert!(took >= Duration::from_millis(1200), "{took:?}");
 }
 
 #[test]
@@ -682,7 +952,7 @@ enum Seen {
 
 struct OobMock {
     url: String,
-    /// The client is in its loop (its first frame after the start frame arrived).
+    /// The client is in its loop and has read what the mock said first, `started` included (its Pong arrived).
     started: std::sync::mpsc::Receiver<()>,
     seen: std::sync::Arc<std::sync::Mutex<Vec<Seen>>>,
 }
@@ -741,10 +1011,10 @@ enum Started {
 }
 
 /// A home-sandboxd for one exec, on one port: its exec WebSocket and the out-of-band signal endpoint. The WebSocket
-/// says `started` (exec id `ex_cli`) as `started` says, then `ready\n`, reads the client's first frame and, with `hold`,
-/// nothing more ever (the client's stdin fills the socket); else it reads on, keeping the `signal` frames, and ends
-/// the command at a SIGTERM. The n-th `POST .../signal` is answered `answers[n]` (the last one past the end): a `200`
-/// ends the command with that signal. A command ends with the exit a signalled one gives (`-sig`).
+/// says `started` (exec id `ex_cli`) as `started` says, then `ready\n`, reads up to the client's answer to a Ping and,
+/// with `hold`, nothing more ever (the client's stdin fills the socket); else it reads on, keeping the `signal` frames,
+/// and ends the command at a SIGTERM. The n-th `POST .../signal` is answered `answers[n]` (the last one past the end):
+/// a `200` ends the command with that signal. A command ends with the exit a signalled one gives (`-sig`).
 fn oob_mock(started: Started, hold: bool, answers: &'static [(u16, &'static str)]) -> OobMock {
     use std::sync::{mpsc, Arc, Mutex};
     use tungstenite::Message;
@@ -794,8 +1064,17 @@ fn oob_mock(started: Started, hold: bool, answers: &'static [(u16, &'static str)
                     if ws.send(ready).is_err() {
                         return;
                     }
-                    if !matches!(ws.read(), Ok(Message::Binary(_)) | Ok(Message::Text(_))) {
+                    // The Pong is the proof that the client read all of the above. Its EOF is none: it comes with the
+                    // start frame, before the client reads anything.
+                    if ws.send(Message::Ping(Vec::new().into())).is_err() {
                         return;
+                    }
+                    loop {
+                        match ws.read() {
+                            Ok(Message::Pong(_)) => break,
+                            Ok(Message::Binary(_)) | Ok(Message::Text(_)) => {}
+                            _ => return,
+                        }
                     }
                     let _ = started_tx.send(());
                     let _ = ws.get_mut().set_read_timeout(Some(Duration::from_millis(20)));

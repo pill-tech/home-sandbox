@@ -11,6 +11,7 @@
 //! and expired (a later `resume` is `409 snapshot_expired`) and its files go; so does a `stopped` row that already
 //! carries `expired_at` (the daemon died while evicting or reaping it), and every evicted dir left in `@vms/.trash`.
 //! The host is clean before the API accepts a request (the listener binds only after this returns).
+//! Per-VM cgroups a crash left behind are emptied and removed before this runs ([`crate::cgroup::Tree::remove_stale`]).
 //!
 //! OSS Phase 2: a `persistent` row is never destroyed here, nor are its files. Its upper is the user's data: a
 //! `starting`/`running`/`stopping`/`failed` one (its VMM gone with the old daemon, its upper possibly cut mid-write)
@@ -321,13 +322,15 @@ pub fn reconcile(cfg: &Config, db: &Db, runner: &dyn Runner) -> Result<Report, S
         }
         // A stopped sandbox whose upper did not survive: a later `resume` is `snapshot_expired` (the client then makes a
         // fresh sandbox), not an ambiguous `not_found`. Destroyed and expired in one statement, an earlier
-        // `expired_at` kept (#255 m5).
+        // `expired_at` kept (#255 m5), and with its reason. A `failed` row that says why it failed keeps that (`None`):
+        // the original cause, as for a persistent one (`Db::recover_persistent`).
+        let has_cause = row.state == "failed" && row.error.as_deref().is_some_and(|e| !e.is_empty());
+        let why = (!has_cause).then_some("destroyed by startup reconcile");
         if row.state == "stopped" {
-            db.expire_and_destroy(&row.id)?;
+            db.expire_and_destroy(&row.id, why)?;
         } else {
-            db.release(&row.id, "destroyed")?;
+            db.release(&row.id, "destroyed", why)?;
         }
-        db.set_error(&row.id, "destroyed by startup reconcile")?;
         rep.rows += 1;
     }
     // 3. Any sbx-* TAP left (rows may be gone, or the DB lost).
@@ -404,6 +407,7 @@ mod tests {
             needs_fsck: false,
             name: None,
             labels: Default::default(),
+            scrub_targets: String::new(),
         }
     }
 

@@ -56,9 +56,12 @@ pub fn validate_run_dir(p: &Path) -> Result<(), String> {
 /// --from <warm>` included (a warm base fixes only the disk). Bigger sizes stay explicit requests within the same
 /// bounds. OSS Phase 2 (P2-11): a host may move the defaults (`SBX_DEFAULT_VCPU` / `_MEM_MIB` / `_DISK_GIB`, what
 /// `--autosize` writes) inside these same bounds; the third element stays the built-in value an unset key keeps.
+///
+/// The disk ceiling bounds one sandbox, not the host: an upper is a sparse file, and admission counts a live one at its
+/// whole cap against the disk commitments (above `DISK_FLOOR_PCT`) and tier 2, so bigger uppers mean fewer at once.
 pub const VCPU: (u32, u32, u32) = (1, 16, DEFAULT_VCPU);
 pub const MEM_MIB: (u32, u32, u32) = (512, 32768, DEFAULT_MEM_MIB);
-pub const DISK_GIB: (u32, u32, u32) = (4, 64, DEFAULT_DISK_GIB);
+pub const DISK_GIB: (u32, u32, u32) = (4, 256, DEFAULT_DISK_GIB);
 pub const DEFAULT_VCPU: u32 = 2;
 pub const DEFAULT_MEM_MIB: u32 = 2048;
 pub const DEFAULT_DISK_GIB: u32 = 16;
@@ -70,6 +73,43 @@ pub const MIN_MEM_MIB: u64 = MEM_MIB.0 as u64;
 /// M3: from this `SBX_SHUTDOWN_GRACE_S` on, `--check-config` warns that the shipped unit's `TimeoutStopSec=45` is too
 /// close (the daemon also needs a few seconds after the grace to stop the rest and exit).
 pub const SHUTDOWN_GRACE_WARN_S: u64 = 40;
+
+/// `SBX_VMM_LANDLOCK` / `SBX_VMM_CGROUP`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfineMode {
+    /// The daemon does not start without it.
+    Enforce,
+    /// Used wherever the host supports it; one warning where it does not.
+    BestEffort,
+    Off,
+}
+
+impl ConfineMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ConfineMode::Enforce => "enforce",
+            ConfineMode::BestEffort => "best-effort",
+            ConfineMode::Off => "off",
+        }
+    }
+}
+
+impl std::str::FromStr for ConfineMode {
+    type Err = ();
+    fn from_str(s: &str) -> Result<ConfineMode, ()> {
+        match s {
+            "enforce" => Ok(ConfineMode::Enforce),
+            "best-effort" => Ok(ConfineMode::BestEffort),
+            "off" => Ok(ConfineMode::Off),
+            _ => Err(()),
+        }
+    }
+}
+
+fn parse_mode(k: &str, v: &str) -> Result<ConfineMode, String> {
+    v.parse()
+        .map_err(|()| format!("{k}={v:?} must be enforce, best-effort or off"))
+}
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -175,6 +215,12 @@ pub struct Config {
     /// A client that does not take a streamed exec/sync/WebSocket frame for this long is cut off (#36 m7): its
     /// vsock connection closes and the guest kills the process group.
     pub client_send_timeout_s: u64,
+    /// How often a live file watch or process output stream checks that its token still holds and still sees the
+    /// sandbox. Not a setting: the API promises 5 seconds, and only tests shorten it.
+    pub live_recheck: std::time::Duration,
+    /// The table of sign-in places an isolated sandbox's bases must have been looked through with
+    /// ([`sbx_proto::cred_env::CRED_TABLE_VERSION`]). Not a setting: only tests raise it, to be a later release.
+    pub cred_table_version: u32,
     /// Phase 3 cold snapshot store (`@snapshots-cold`, a Phase 1 subvolume).
     pub snapshots_dir: PathBuf,
     /// zstd level of stored chunks (clamped to 1..=19).
@@ -206,6 +252,21 @@ pub struct Config {
     pub snap_prepare_timeout_s: u64,
     /// Saves running at once (more get 503).
     pub max_concurrent_snapshots: u32,
+    /// `POST /v1/bases/build` ([`crate::base_build`]): the installed base its builder VMs boot (`SBX_BASE_BUILDER_IMAGE`;
+    /// unset: `base`, `dev`, `docker` or the only one installed). It needs `curl`, `mkfs.erofs` and a current guest agent.
+    pub base_builder_image: Option<String>,
+    /// Builds at once (more get 503).
+    pub max_concurrent_base_builds: u32,
+    /// The longest a build may take, and what one without `timeout_s` gets.
+    pub base_build_timeout_s: u64,
+    /// The largest base (`.erofs`) a build may produce.
+    pub base_build_max_bytes: u64,
+    /// The most an image may unpack to, inside the builder VM.
+    pub base_build_max_unpacked_bytes: u64,
+    /// Let builders speak plain HTTP to a registry on a loopback or private address (never any other). Off.
+    pub base_build_allow_insecure_http: bool,
+    /// The agent's path in every base (not a setting: tests put a stand-in there).
+    pub guest_agent_path: PathBuf,
     /// Guest `init_on_free=1`: zero freed pages (for opt-in RAM snapshots). Off by default: the kernel then zeroes
     /// all guest RAM during boot (measured on a 16-core build host: 4.6 / 23.8 / 43.3 s to the agent for 1 / 4 / 8 GiB, against
     /// 0.8 / 1.5 / 1.8 s without) and the host commits all of it at once.
@@ -257,6 +318,23 @@ pub struct Config {
     /// like the request lists ([`storage::validate_isolate_lists`]); a request that sends either list uses its own.
     pub isolate_scrub_extra: Vec<String>,
     pub isolate_preserve: Vec<String>,
+    /// Per-VM Landlock file system confinement of the VMM ([`crate::confinement`], `SBX_VMM_LANDLOCK`).
+    pub vmm_landlock: ConfineMode,
+    /// Per-VM cgroup v2 limits in the unit's delegated subtree ([`crate::cgroup`], `SBX_VMM_CGROUP`).
+    pub vmm_cgroup: ConfineMode,
+    /// `cpu.max`: a VMM may use this percent of its VM's vCPUs per period (`SBX_CGROUP_CPU_QUOTA_PCT`, 0: no quota;
+    /// `SBX_CGROUP_CPU_PERIOD_US`).
+    pub cgroup_cpu_quota_pct: u32,
+    pub cgroup_cpu_period_us: u64,
+    /// With a quota: this percent of one CPU on top, for Firecracker's own threads (`SBX_CGROUP_CPU_OVERHEAD_PCT`).
+    pub cgroup_cpu_overhead_pct: u32,
+    /// `memory.high`: the VM's RAM plus 1/64 of it plus this (`SBX_CGROUP_MEM_OVERHEAD_MIB`), with room for the VMM, its
+    /// page tables and page cache; `memory.max` is 1 GiB above. Admission charges the expected cost, `vmm_overhead_mib`.
+    pub cgroup_mem_overhead_mib: u64,
+    /// `pids.max` (`SBX_CGROUP_PIDS_MAX`): Firecracker runs one thread per vCPU and a few more.
+    pub cgroup_pids_max: u32,
+    /// `io.max` on the disks behind `vms_dir`, e.g. `rbps=524288000 wiops=50000` (`SBX_CGROUP_IO_MAX`). Unset: no limit.
+    pub cgroup_io_max: Option<String>,
 }
 
 impl Default for Config {
@@ -323,6 +401,8 @@ impl Default for Config {
             ws_idle_s: 90,
             kill_grace_s: 5,
             client_send_timeout_s: 120,
+            live_recheck: std::time::Duration::from_secs(5),
+            cred_table_version: sbx_proto::cred_env::CRED_TABLE_VERSION,
             snapshots_dir: "/srv/sandbox/@snapshots-cold".into(),
             snap_zstd_level: 15,
             snap_threads: 0,
@@ -336,6 +416,13 @@ impl Default for Config {
             max_concurrent_fsck: 4,
             snap_prepare_timeout_s: 300,
             max_concurrent_snapshots: 2,
+            base_builder_image: None,
+            max_concurrent_base_builds: 1,
+            base_build_timeout_s: 600,
+            base_build_max_bytes: 4 * GIB,
+            base_build_max_unpacked_bytes: 8 * GIB,
+            base_build_allow_insecure_http: false,
+            guest_agent_path: "/usr/local/bin/sbx-guest-agent".into(),
             guest_init_on_free: false,
             endpoint_host: None,
             endpoint_bind: "127.0.0.1:7443".parse().expect("literal"),
@@ -356,6 +443,14 @@ impl Default for Config {
             default_disk_gib: DEFAULT_DISK_GIB,
             isolate_scrub_extra: vec![],
             isolate_preserve: vec![],
+            vmm_landlock: ConfineMode::Enforce,
+            vmm_cgroup: ConfineMode::BestEffort,
+            cgroup_cpu_quota_pct: 100,
+            cgroup_cpu_period_us: 100_000,
+            cgroup_cpu_overhead_pct: 100,
+            cgroup_mem_overhead_mib: 256,
+            cgroup_pids_max: 128,
+            cgroup_io_max: None,
         }
     }
 }
@@ -547,8 +642,24 @@ impl Config {
             "SBX_E2FSCK" => self.e2fsck_bin = v.into(),
             "SBX_FSCK_TIMEOUT_S" => self.fsck_timeout_s = parse(k, v)?,
             "SBX_MAX_CONCURRENT_FSCK" => self.max_concurrent_fsck = parse(k, v)?,
+            "SBX_VMM_LANDLOCK" => self.vmm_landlock = parse_mode(k, v)?,
+            "SBX_VMM_CGROUP" => self.vmm_cgroup = parse_mode(k, v)?,
+            "SBX_CGROUP_CPU_QUOTA_PCT" => self.cgroup_cpu_quota_pct = parse(k, v)?,
+            "SBX_CGROUP_CPU_PERIOD_US" => self.cgroup_cpu_period_us = parse(k, v)?,
+            "SBX_CGROUP_CPU_OVERHEAD_PCT" => self.cgroup_cpu_overhead_pct = parse(k, v)?,
+            "SBX_CGROUP_MEM_OVERHEAD_MIB" => self.cgroup_mem_overhead_mib = parse(k, v)?,
+            "SBX_CGROUP_PIDS_MAX" => self.cgroup_pids_max = parse(k, v)?,
+            "SBX_CGROUP_IO_MAX" => {
+                self.cgroup_io_max = crate::cgroup::parse_io_max(v).map_err(|e| format!("{k}: {e}"))?
+            }
             "SBX_SNAP_PREPARE_TIMEOUT_S" => self.snap_prepare_timeout_s = parse(k, v)?,
             "SBX_MAX_CONCURRENT_SNAPSHOTS" => self.max_concurrent_snapshots = parse(k, v)?,
+            "SBX_BASE_BUILDER_IMAGE" => self.base_builder_image = (!v.is_empty()).then(|| v.to_string()),
+            "SBX_MAX_CONCURRENT_BASE_BUILDS" => self.max_concurrent_base_builds = parse(k, v)?,
+            "SBX_BASE_BUILD_TIMEOUT_S" => self.base_build_timeout_s = parse(k, v)?,
+            "SBX_BASE_BUILD_MAX_BYTES" => self.base_build_max_bytes = parse(k, v)?,
+            "SBX_BASE_BUILD_MAX_UNPACKED_BYTES" => self.base_build_max_unpacked_bytes = parse(k, v)?,
+            "SBX_BASE_BUILD_ALLOW_INSECURE_HTTP" => self.base_build_allow_insecure_http = parse_bool(k, v)?,
             "SBX_GUEST_INIT_ON_FREE" => self.guest_init_on_free = parse_bool(k, v)?,
             "BOOT_TIMEOUT_S" => self.boot_timeout_s = parse(k, v)?,
             "SBX_VCPU_BUDGET" => self.vcpu_budget = parse(k, v)?,
@@ -688,6 +799,33 @@ impl Config {
         }
         if !(5..=300).contains(&self.shutdown_grace_s) {
             return Err("SBX_SHUTDOWN_GRACE_S must be 5..=300".into());
+        }
+        Ok(())
+    }
+
+    /// The kernel's own bounds on `cpu.max` (period 1 ms..=1 s, quota >= 1 ms, here for the smallest VM), and floors
+    /// under which a healthy VMM would be killed or could not start its threads.
+    fn validate_cgroup(&self) -> Result<(), String> {
+        if !(1_000..=1_000_000).contains(&self.cgroup_cpu_period_us) {
+            return Err("SBX_CGROUP_CPU_PERIOD_US must be 1000..=1000000".into());
+        }
+        let overhead = u64::from(self.cgroup_cpu_overhead_pct);
+        if overhead > 400 {
+            return Err("SBX_CGROUP_CPU_OVERHEAD_PCT must be 0..=400".into());
+        }
+        let pct = u64::from(self.cgroup_cpu_quota_pct);
+        if pct > 1000 || (pct > 0 && self.cgroup_cpu_period_us * (pct + overhead) / 100 < 1_000) {
+            return Err(
+                "SBX_CGROUP_CPU_QUOTA_PCT must be 0 (no quota) or up to 1000, and with SBX_CGROUP_CPU_OVERHEAD_PCT at \
+                 least 1000 us of SBX_CGROUP_CPU_PERIOD_US"
+                    .into(),
+            );
+        }
+        if !(256..=16_384).contains(&self.cgroup_mem_overhead_mib) {
+            return Err("SBX_CGROUP_MEM_OVERHEAD_MIB must be 256..=16384".into());
+        }
+        if !(32..=4096).contains(&self.cgroup_pids_max) {
+            return Err("SBX_CGROUP_PIDS_MAX must be 32..=4096".into());
         }
         Ok(())
     }
@@ -853,6 +991,7 @@ impl Config {
         self.validate_persistent()?;
         self.validate_create_defaults()?;
         self.validate_isolate_defaults()?;
+        self.validate_cgroup()?;
         if !(1..=3600).contains(&self.client_send_timeout_s) {
             return Err("SBX_CLIENT_SEND_TIMEOUT_S must be 1..=3600".into());
         }
@@ -867,6 +1006,25 @@ impl Config {
         }
         if !(1..=16).contains(&self.max_concurrent_snapshots) || self.snap_threads > 64 {
             return Err("SBX_MAX_CONCURRENT_SNAPSHOTS must be 1..=16 and SBX_SNAP_THREADS <= 64".into());
+        }
+        if self
+            .base_builder_image
+            .as_deref()
+            .is_some_and(|b| !storage::valid_image(b))
+        {
+            return Err("SBX_BASE_BUILDER_IMAGE must be a base name ([a-z0-9][a-z0-9._-]{0,63})".into());
+        }
+        if !(1..=4).contains(&self.max_concurrent_base_builds) {
+            return Err("SBX_MAX_CONCURRENT_BASE_BUILDS must be 1..=4".into());
+        }
+        if !(crate::base_build::MIN_TIMEOUT_S..=3600).contains(&self.base_build_timeout_s) {
+            return Err("SBX_BASE_BUILD_TIMEOUT_S must be 30..=3600".into());
+        }
+        if !(64 * MIB..=16 * GIB).contains(&self.base_build_max_bytes) {
+            return Err("SBX_BASE_BUILD_MAX_BYTES must be 64 MiB..=16 GiB".into());
+        }
+        if !(256 * MIB..=64 * GIB).contains(&self.base_build_max_unpacked_bytes) {
+            return Err("SBX_BASE_BUILD_MAX_UNPACKED_BYTES must be 256 MiB..=64 GiB".into());
         }
         if self.snapshots_dir.as_os_str().is_empty() || !self.snapshots_dir.is_absolute() {
             return Err("SBX_SNAPSHOTS_DIR must be an absolute path".into());
@@ -1281,6 +1439,23 @@ mod tests {
             ("SBX_FSCK_TIMEOUT_S", "0"),
             ("SBX_MAX_CONCURRENT_FSCK", "0"),
             ("SBX_MAX_CONCURRENT_FSCK", "65"),
+            ("SBX_CGROUP_CPU_PERIOD_US", "999"),
+            ("SBX_CGROUP_CPU_PERIOD_US", "1000001"),
+            ("SBX_CGROUP_CPU_QUOTA_PCT", "1001"),
+            ("SBX_CGROUP_CPU_OVERHEAD_PCT", "401"),
+            ("SBX_CGROUP_MEM_OVERHEAD_MIB", "64"),
+            ("SBX_CGROUP_MEM_OVERHEAD_MIB", "255"),
+            ("SBX_CGROUP_MEM_OVERHEAD_MIB", "16385"),
+            ("SBX_CGROUP_PIDS_MAX", "31"),
+            ("SBX_BASE_BUILDER_IMAGE", "../x"),
+            ("SBX_MAX_CONCURRENT_BASE_BUILDS", "0"),
+            ("SBX_MAX_CONCURRENT_BASE_BUILDS", "5"),
+            ("SBX_BASE_BUILD_TIMEOUT_S", "29"),
+            ("SBX_BASE_BUILD_TIMEOUT_S", "3601"),
+            ("SBX_BASE_BUILD_MAX_BYTES", "1048576"),
+            ("SBX_BASE_BUILD_MAX_BYTES", "17179869185"),
+            ("SBX_BASE_BUILD_MAX_UNPACKED_BYTES", "1048576"),
+            ("SBX_BASE_BUILD_MAX_UNPACKED_BYTES", "68719476737"),
             ("SBX_VM_UID_BASE", "2147480000"),
             ("SBX_VM_USER", "root"),
             ("SBX_VCPU_BUDGET", "0"),
@@ -1314,7 +1489,7 @@ mod tests {
         assert_eq!((VCPU.2, MEM_MIB.2, DISK_GIB.2), (2, 2048, 16));
         assert_eq!(
             (VCPU.0, VCPU.1, MEM_MIB.0, MEM_MIB.1, DISK_GIB.0, DISK_GIB.1),
-            (1, 16, 512, 32768, 4, 64)
+            (1, 16, 512, 32768, 4, 256)
         );
         // A daemon.env for the 60-VM thread tier validates as one file.
         let mut c = Config::default();
@@ -1886,7 +2061,7 @@ mod tests {
             ("SBX_DEFAULT_MEM_MIB", "511"),
             ("SBX_DEFAULT_MEM_MIB", "32769"),
             ("SBX_DEFAULT_DISK_GIB", "3"),
-            ("SBX_DEFAULT_DISK_GIB", "65"),
+            ("SBX_DEFAULT_DISK_GIB", "257"),
         ] {
             let mut c = Config::default();
             c.set(k, v).unwrap();
@@ -1899,7 +2074,7 @@ mod tests {
             ("SBX_DEFAULT_MEM_MIB", "512"),
             ("SBX_DEFAULT_MEM_MIB", "32768"),
             ("SBX_DEFAULT_DISK_GIB", "4"),
-            ("SBX_DEFAULT_DISK_GIB", "64"),
+            ("SBX_DEFAULT_DISK_GIB", "256"),
         ] {
             let mut c = Config::default();
             c.set(k, v).unwrap();
@@ -2030,5 +2205,61 @@ mod tests {
         c.resolve_pool_layout();
         let w = c.probe_fs_warnings();
         assert!(w.iter().any(|m| m.contains("TimeoutStopSec")), "{w:?}");
+    }
+
+    #[test]
+    fn vmm_confinement_settings() {
+        let d = Config::default();
+        assert_eq!(
+            (d.vmm_landlock, d.vmm_cgroup),
+            (ConfineMode::Enforce, ConfineMode::BestEffort)
+        );
+        let mut c = Config::default();
+        c.apply_env(
+            "SBX_VMM_LANDLOCK=best-effort\nSBX_VMM_CGROUP=enforce\nSBX_CGROUP_CPU_QUOTA_PCT=0\n\
+             SBX_CGROUP_CPU_PERIOD_US=50000\nSBX_CGROUP_CPU_OVERHEAD_PCT=0\nSBX_CGROUP_MEM_OVERHEAD_MIB=512\nSBX_CGROUP_PIDS_MAX=64\n\
+             SBX_CGROUP_IO_MAX=\"rbps=524288000 wiops=50000\"\n",
+        )
+        .unwrap();
+        c.validate().unwrap();
+        assert_eq!(
+            (c.vmm_landlock, c.vmm_cgroup),
+            (ConfineMode::BestEffort, ConfineMode::Enforce)
+        );
+        assert_eq!(
+            crate::cgroup::Limits::of(&c),
+            crate::cgroup::Limits {
+                cpu_period_us: 50_000,
+                cpu_quota_pct: 0,
+                cpu_overhead_pct: 0,
+                mem_overhead_mib: 512,
+                pids_max: 64,
+                io_max: Some("rbps=524288000 wiops=50000".into()),
+            }
+        );
+        for bad in [
+            "SBX_VMM_LANDLOCK=1",
+            "SBX_VMM_LANDLOCK=",
+            "SBX_VMM_CGROUP=on",
+            "SBX_CGROUP_IO_MAX=rbps=1M",
+        ] {
+            assert!(Config::default().apply_env(bad).is_err(), "{bad}");
+        }
+        // The kernel refuses a quota under 1 ms.
+        c.apply_env("SBX_CGROUP_CPU_PERIOD_US=1000\nSBX_CGROUP_CPU_QUOTA_PCT=50\n")
+            .unwrap();
+        assert!(c.validate().unwrap_err().contains("SBX_CGROUP_CPU_QUOTA_PCT"));
+        c.apply_env("SBX_CGROUP_CPU_OVERHEAD_PCT=50\n").unwrap();
+        c.validate().unwrap();
+        // The bounds themselves are fine, and the defaults are the documented ones.
+        assert_eq!((d.cgroup_mem_overhead_mib, d.cgroup_cpu_overhead_pct), (256, 100));
+        for ok in [
+            "SBX_CGROUP_MEM_OVERHEAD_MIB=256\nSBX_CGROUP_CPU_OVERHEAD_PCT=0",
+            "SBX_CGROUP_MEM_OVERHEAD_MIB=16384\nSBX_CGROUP_CPU_OVERHEAD_PCT=400",
+        ] {
+            let mut c = Config::default();
+            c.apply_env(ok).unwrap();
+            c.validate().unwrap();
+        }
     }
 }

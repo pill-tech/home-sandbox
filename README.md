@@ -7,11 +7,13 @@ never reach the host's LAN, tailnet, loopback or link-local addresses.
 
 | | |
 |---|---|
-| Isolation | KVM + Firecracker, one jailed VMM per sandbox under its own UID |
-| Bases | `base`, `dev`, `docker` (Ubuntu 24.04 EROFS images, zstd) and saved warm bases |
+| Isolation | KVM + Firecracker, one VMM per sandbox under its own unprivileged UID, confined with Landlock and its own cgroup v2 |
+| Bases | `base`, `dev`, `docker` (Ubuntu 24.04 EROFS images, zstd), any OCI image (`hsbx bases build --from-image python:3.13`) and saved warm bases |
 | Lifetimes | ephemeral (destroyed on stop) or persistent (survives stops and restarts) |
 | Egress | `direct-nat`, `wireguard-killswitch` or `none` |
 | API | HTTP + SSE + WebSocket, OpenAPI 3.1 ([`api/openapi.yaml`](api/openapi.yaml)) |
+| Clients | `hsbx`, [Python](sdk/python/README.md) and [TypeScript](sdk/typescript/README.md) SDKs without dependencies |
+| Agents | `hsbx mcp` (Model Context Protocol, with a tool policy) and a portable [skill](skills/home-sandbox/SKILL.md) |
 | Hosts | Ubuntu 24.04, Debian 12/13 on x86_64 with `/dev/kvm` |
 | License | `Apache-2.0 OR MIT` |
 
@@ -30,15 +32,16 @@ disks. The release ships the ISO in parts (`home-sandbox-baremetal-<ver>-amd64.i
 
 | Guide | |
 |---|---|
-| [docs/quickstart.md](docs/quickstart.md) | first install, first sandbox, egress profiles |
+| [docs/quickstart.md](docs/quickstart.md) | first sandbox in 60 seconds (CLI, Python, TypeScript, MCP), egress profiles |
 | [docs/install-existing-host.md](docs/install-existing-host.md) | every installer option, re-runs, upgrades, offline installs |
 | [docs/install-bare-metal.md](docs/install-bare-metal.md) | ISO / kexec install, one or two disks |
 | [docs/architecture.md](docs/architecture.md) | how it works |
+| [docs/benchmarks.md](docs/benchmarks.md) | `hsbx bench`: method, commands, report format |
 | [docs/pill-integration.md](docs/pill-integration.md) | optional: Home Sandbox as a Pill sandbox provider |
 
 ## Use
 
-The API token is `/etc/home-sandbox/api-token` (0600, root).
+The root API token is `/etc/home-sandbox/api-token` (0600, root).
 
 | Task | Command |
 |---|---|
@@ -48,22 +51,37 @@ The API token is `/etc/home-sandbox/api-token` (0600, root).
 | Keep it or not | `hsbx persist work on` · `hsbx persist work off` |
 | Stop / resume | `hsbx stop work` · `hsbx resume work --wait` |
 | Docker inside the VM | `hsbx up builder --base docker` |
+| A base from any OCI image | `hsbx bases build --from-image python:3.13` · `hsbx run --base python-3.13 -- python3 app.py` |
 | Move to another base | `hsbx rebase work --to docker` |
 | Files | `hsbx cp work:/workspace/out ./` · `hsbx export work -o work.tar.zst` |
+| Destroy all with a label | `hsbx bulk-kill --label run=42 --dry-run` · `hsbx bulk-kill --label run=42` |
+| One file, or changes as they happen | `hsbx fs read work notes.txt` · `hsbx fs write work notes.txt -i notes.txt` · `hsbx fs watch work --recursive` |
+| A process that outlives the client | `hsbx proc start work -- npm run dev` · `hsbx proc attach work PROC_ID` · `hsbx proc ls work` |
 | State | `hsbx ls` · `hsbx status` · `hsbx doctor --smoke` |
+| Measure this host | `hsbx bench --suite all` |
+| A scoped, expiring token for a client | `hsbx token create --name ci --scope read,exec --ttl 7d` · `hsbx token ls` · `hsbx token revoke TOKEN_ID` |
 
-Every command is a call to the daemon's API; anything `hsbx` does can be scripted against
-[`api/openapi.yaml`](api/openapi.yaml) directly.
+Every command is a call to the daemon's API ([`api/openapi.yaml`](api/openapi.yaml)). From a program, use an SDK:
+
+```python
+from home_sandbox import HomeSandboxClient      # sdk/python; HSBX_URL, HSBX_TOKEN or HSBX_TOKEN_FILE
+
+with HomeSandboxClient().sandbox("dev") as sb:  # a new microVM, destroyed after the block
+    print(sb.exec(["uname", "-a"]).stdout_text)
+```
+
+For an agent, `hsbx mcp` offers the same as tools: `--sandbox work` keeps it to one sandbox, `--read-only` to looking.
 
 ## Security model
 
-- A sandbox is a KVM guest. Its Firecracker VMM runs jailed, with its own UID and only its own files.
+- A sandbox is a KVM guest. Its Firecracker VMM runs under its own unprivileged UID, owns only its own files, and
+  keeps Firecracker's default seccomp filters.
 - The host firewall (`table inet home_sandbox`) is in place before the sandbox bridge comes up and stays when egress
   is stopped. Bridge ports are isolated from each other; spoofed sources and ARP are dropped.
 - Sandboxes never reach `blocked4`: the host's LAN, tailnet (100.64.0.0/10), loopback, link-local and the other
   private ranges. Drops are counted.
-- The API listens on loopback by default and refuses `0.0.0.0` and the sandbox bridge. Every request needs the
-  bearer token.
+- The API listens on loopback by default and refuses `0.0.0.0` and the sandbox bridge. Every request needs a
+  bearer token: the root token, or a scoped, expiring one it minted.
 - Release files are checked against `SHA256SUMS`; `SHA256SUMS` is signed keyless with cosign.
 
 Details and reporting: [SECURITY.md](SECURITY.md).
@@ -90,6 +108,8 @@ bare-metal ISO from pinned, checksummed inputs. See [CONTRIBUTING.md](CONTRIBUTI
 | `kernel/` | guest kernel build and config check |
 | `installer/` | existing-host installer, bare-metal ISO installer |
 | `api/` | OpenAPI 3.1 |
+| `sdk/` | the Python and TypeScript SDKs and the conformance suite they share with `hsbx` |
+| `skills/` | the agent skill ([agentskills.io](https://agentskills.io)) |
 
 ## License
 

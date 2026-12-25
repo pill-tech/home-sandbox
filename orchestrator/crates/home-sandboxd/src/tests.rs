@@ -201,7 +201,7 @@ async fn bad_requests_are_400() {
     for body in [
         json!({"image": "smoke-docker", "thread": "t", "vcpu": 17}),
         json!({"image": "smoke-docker", "thread": "t", "mem_mib": 100}),
-        json!({"image": "smoke-docker", "thread": "t", "disk_gib": 65}),
+        json!({"image": "smoke-docker", "thread": "t", "disk_gib": 257}),
         json!({"image": "../etc/passwd", "thread": "t"}),
         json!({"image": "missing", "thread": "t"}),
         json!({"image": "smoke-docker", "thread": "a\nb"}),
@@ -1078,6 +1078,8 @@ fn websocket_end_is_named_in_the_journal_and_the_close_frame() {
     for (branch, code) in [
         ("guest_exit", 1000),
         ("bad_request", 1008),
+        ("unauthorized", 1008),
+        ("not_found", 1008),
         ("up_client_close", 1011),
         // The guest exited but its exit code never reached the client: no normal end.
         ("ws_send_exit", 1011),
@@ -1182,6 +1184,21 @@ pub(crate) fn noise(n: usize, seed: u64) -> Vec<u8> {
     v
 }
 
+/// Writes the executable script `p` (`#!/bin/sh`, then `body`) from a child process. Were it open for writing in this
+/// one, a child another test forks at that moment would inherit it, and running the script would fail with `ETXTBSY`.
+pub(crate) fn write_script(p: &std::path::Path, body: &str) {
+    let st = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            "printf '#!/bin/sh\\n%s\\n' \"$1\" >\"$0\" && chmod 755 \"$0\"",
+        ])
+        .arg(p)
+        .arg(body)
+        .status()
+        .unwrap();
+    assert!(st.success(), "writing {}: {st}", p.display());
+}
+
 pub(crate) fn scribble(e: &Env, id: &str, parts: &[(u64, Vec<u8>)]) {
     use std::os::unix::fs::FileExt;
     let f = std::fs::OpenOptions::new()
@@ -1197,11 +1214,21 @@ pub(crate) fn scribble(e: &Env, id: &str, parts: &[(u64, Vec<u8>)]) {
 /// reconcile, then a fresh `Manager` (empty lock, VMM and base-hash maps) with a new runner and backend behind a new
 /// router. The cold store is opened at a dir of its own (the first daemon's store keeps its `flock`).
 pub(crate) fn restarted(e: &Env) -> (Router, Arc<Manager>, crate::reconcile::Report) {
+    restarted_with(e, |_| {})
+}
+
+/// [`restarted`] with another configuration. The warm base store is `snapshots_dir` as `tweak` leaves it (new and empty
+/// unless it puts something there).
+pub(crate) fn restarted_with(
+    e: &Env,
+    tweak: impl FnOnce(&mut Config),
+) -> (Router, Arc<Manager>, crate::reconcile::Report) {
     let db = Db::open(&e.cfg.db_path).unwrap();
     let runner = Arc::new(Recorder::new());
     let rep = crate::reconcile::reconcile(&e.cfg, &db, runner.as_ref()).unwrap();
     let mut cfg = e.cfg.clone();
     cfg.snapshots_dir = e._dir.path().join("cold-after-restart");
+    tweak(&mut cfg);
     let store = sbx_snapstore::Store::open(&cfg.snapshots_dir).unwrap();
     let backend = Arc::new(MockBackend::new(e._dir.path().join("workspace")));
     let user = VmUser {
@@ -1764,15 +1791,7 @@ async fn a_base_replaced_during_launch_fails_the_boot() {
     let id = v["id"].as_str().unwrap().to_string();
     wait_state(&e, &id, "failed").await;
     assert!(swapped.load(Ordering::SeqCst), "the hook ran inside launch");
-    // The error is written right after the teardown marks the row failed.
-    let t = Instant::now();
-    let r = loop {
-        let r = e.mgr.db().get(&id).unwrap().unwrap();
-        if r.error.is_some() || t.elapsed() > Duration::from_secs(5) {
-            break r;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
+    let r = e.mgr.db().get(&id).unwrap().unwrap();
     let err = r.error.clone().unwrap_or_default();
     assert!(err.contains("was replaced while this VM booted"), "{err}");
     // The hash recorded before launch is the old image's, and the VM is gone with its leases and upper.
@@ -1826,6 +1845,7 @@ async fn a_dropped_save_request_keeps_its_slot_until_the_save_ends() {
     scribble(&e, &id, &[(0, noise(200_000, 7))]);
     let gate = e.mgr.save_gate.write().await;
     let req = crate::manager::SaveReq {
+        selector: None,
         name: "detached".into(),
         sandbox_id: id.clone(),
         replace: false,
@@ -1911,15 +1931,21 @@ async fn a_destroy_before_boot_releases_the_restore_pin() {
 
 // ---- out-of-band exec control: ExecSignal / ExecKill ----
 
-type WsClient = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+pub(crate) type WsClient =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 /// Serve the API on a loopback port and open an authorized exec WebSocket to sandbox `id`.
 async fn ws_open(e: &Env, id: &str) -> WsClient {
-    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = e.app.clone();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    ws_connect(addr, id).await
+}
+
+/// An authorized exec WebSocket to sandbox `id` of the API served on `addr`.
+pub(crate) async fn ws_connect(addr: std::net::SocketAddr, id: &str) -> WsClient {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let mut req = format!("ws://{addr}/v1/sandboxes/{id}/exec/ws")
         .into_client_request()
         .unwrap();
@@ -1928,7 +1954,7 @@ async fn ws_open(e: &Env, id: &str) -> WsClient {
     tokio_tungstenite::connect_async(req).await.unwrap().0
 }
 
-fn ws_json(v: Value) -> tokio_tungstenite::tungstenite::Message {
+pub(crate) fn ws_json(v: Value) -> tokio_tungstenite::tungstenite::Message {
     tokio_tungstenite::tungstenite::Message::Text(v.to_string().into())
 }
 
@@ -1989,6 +2015,12 @@ async fn wait_proc(pid: i32, want: Option<char>, limit: Duration, what: &str) {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// The command (a `sleep`) is alive and neither stopped nor a zombie. Not one look at its state: it may still be on its
+/// way there (its shell writes the pid file before it execs), or be woken for an instant.
+async fn wait_asleep(pid: i32) {
+    wait_proc(pid, Some('S'), Duration::from_secs(5), "alive and asleep").await;
 }
 
 /// Send `data` as binary messages of 256 KiB; every send must go through (the session keeps reading the client).
@@ -2085,7 +2117,7 @@ async fn websocket_sigterm_is_prompt_with_stdin_wedged() {
     let pid = wait_pid(&pidf).await;
     ws_send_stdin(&mut tx, &vec![b's'; WEDGE_BYTES]).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(proc_state(pid), Some('S'));
+    wait_asleep(pid).await;
     let t = Instant::now();
     tx.send(ws_json(json!({"type": "signal", "signal": libc::SIGTERM})))
         .await
@@ -2116,7 +2148,7 @@ async fn websocket_hangup_with_wedged_stdin_kills_the_group_out_of_band() {
     let pid = wait_pid(&pidf).await;
     ws_send_stdin(&mut tx, &vec![b'h'; WEDGE_BYTES]).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(proc_state(pid), Some('S'));
+    wait_asleep(pid).await;
     let _ = tx
         .send(tokio_tungstenite::tungstenite::Message::Close(None))
         .await;
@@ -2190,7 +2222,7 @@ async fn ndjson_client_gone_with_wedged_stdin_kills_the_group_out_of_band() {
     assert_eq!(resp.status(), StatusCode::OK);
     let pid = wait_pid(&pidf).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(proc_state(pid), Some('S'));
+    wait_asleep(pid).await;
     drop(resp); // the client hangs up
     wait_proc(
         pid,
@@ -2305,7 +2337,7 @@ async fn websocket_tiny_stdin_messages_never_starve_a_signal() {
         .unwrap();
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(proc_state(pid), Some('S'));
+    wait_asleep(pid).await;
     let t = Instant::now();
     tx.send(ws_json(json!({"type": "signal", "signal": libc::SIGTERM})))
         .await
@@ -2455,7 +2487,7 @@ async fn oob_signal_endpoint_auth_validation_isolation_and_cleanup() {
         "another sandbox's exec: {v}"
     );
     // None of that touched the command.
-    assert_eq!(proc_state(pid), Some('S'));
+    wait_asleep(pid).await;
 
     // The real thing.
     let (s, v) = post_signal(&e, &a, &ex, &term, Some(&bearer())).await;
@@ -2563,7 +2595,7 @@ async fn oob_http_signal_gets_past_a_wedged_websocket() {
         "stalled after only {wedged_at} bytes"
     );
     assert!(!flood.is_finished());
-    assert_eq!(proc_state(pid), Some('S'));
+    wait_asleep(pid).await;
     let t = Instant::now();
     let (s, v) = post_signal(
         &e,
@@ -2873,4 +2905,307 @@ async fn health_reports_balloon_reclaim_additively() {
     assert_eq!(h["mem_available_mib"], 20_000);
     let at = h["balloon_reclaim_last_tick_at"].as_i64().unwrap();
     assert!((crate::db::now() - at).abs() < 60, "{h}");
+}
+
+// ---- WebSocket exec: the client is drained after the guest's exit, so late stdin never resets the connection ----
+
+/// Read a WebSocket exec up to its Close frame: (stdout, exit code, Close reason). Any error before the Close (a
+/// `ConnectionReset` above all) is the `Err`, with what had arrived until then.
+pub(crate) async fn ws_collect_strict(ws: &mut WsClient) -> Result<(Vec<u8>, Option<i64>, String), String> {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message as M;
+    let (mut out, mut code) = (vec![], None);
+    loop {
+        match ws.next().await {
+            Some(Ok(M::Binary(b))) if b[0] == 1 => out.extend_from_slice(&b[1..]),
+            Some(Ok(M::Text(t))) => {
+                let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                if v["type"] == "exit" {
+                    code = v["code"].as_i64();
+                }
+            }
+            Some(Ok(M::Close(f))) => return Ok((out, code, f.unwrap().reason.to_string())),
+            Some(Ok(_)) => {}
+            Some(Err(e)) => return Err(format!("{e} after {} bytes of stdout, exit {code:?}", out.len())),
+            None => {
+                return Err(format!(
+                    "no Close after {} bytes of stdout, exit {code:?}",
+                    out.len()
+                ))
+            }
+        }
+    }
+}
+
+/// `(peer, timeout, cap)`: how the drains ended so far, as `/v1/health` reports them.
+pub(crate) async fn ws_drain_totals(e: &Env) -> (u64, u64, u64) {
+    let (s, v) = call(&e.app, "GET", "/v1/health", None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let n = |k: &str| v[k].as_u64().unwrap_or_else(|| panic!("no {k}: {v}"));
+    (
+        n("ws_drain_peer_total"),
+        n("ws_drain_timeout_total"),
+        n("ws_drain_cap_total"),
+    )
+}
+
+/// Wait until the drains ended so far are `want` (a session counts its own a moment before its socket closes).
+async fn wait_drains(e: &Env, want: (u64, u64, u64)) {
+    let t = Instant::now();
+    loop {
+        let got = ws_drain_totals(e).await;
+        if got == want {
+            return;
+        }
+        assert!(t.elapsed() < Duration::from_secs(10), "{got:?}, not {want:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The `started` frame of an exec whose command is launched now.
+async fn ws_launched(ws: &mut WsClient) {
+    use futures_util::StreamExt;
+    let m = tokio::time::timeout(Duration::from_secs(10), ws.next())
+        .await
+        .expect("no started frame")
+        .expect("the session ended before its started frame")
+        .unwrap();
+    let v: Value = serde_json::from_str(m.to_text().unwrap()).unwrap();
+    assert_eq!(v["type"], "started", "{v}");
+}
+
+/// From here on the client's side of `ws` as a plain socket, so nothing answers the server's Close: how the server
+/// ended the connection (`Ok` for a clean end of stream).
+async fn raw_eof(ws: &mut WsClient) -> std::io::Result<()> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = [0u8; 4096];
+    while ws.get_mut().read(&mut buf).await? != 0 {}
+    Ok(())
+}
+
+/// A WAN client in slow motion: the command prints far more than the client's receive window and exits without reading
+/// its stdin, and the client's stdin and EOF arrive only after the session has sent everything (output, exit, Close),
+/// while most of it is still in the server's send buffer. A socket closed by then answers that stdin with a reset and
+/// throws the rest away (`os error 104`, no exit code); the drain takes it, and everything arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn websocket_late_stdin_after_a_fast_exit_loses_nothing() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message as M;
+    // More than the client's default receive buffer (128 KiB) takes, less than the server's send buffer holds.
+    const OUT: usize = 512 * 1024;
+    let want: Vec<u8> = b"0123456789abcde\n".iter().copied().cycle().take(OUT).collect();
+    let e = env();
+    let id = create_running(&e).await;
+    let cmd = json!({"cmd": ["sh", "-c", format!("sleep 0.1; yes 0123456789abcde | head -c {OUT}")]});
+    let mut on_time = 0;
+    for _ in 0..30 {
+        let mut ws = ws_open(&e, &id).await;
+        ws.send(ws_json(cmd.clone())).await.unwrap();
+        // The exec is registered while it runs, and off right before the session sends its Close.
+        let t = Instant::now();
+        while e.execs.len() == 0 {
+            assert!(t.elapsed() < Duration::from_secs(10), "the exec never started");
+            tokio::task::yield_now().await;
+        }
+        let mut running = Instant::now();
+        while e.execs.len() != 0 {
+            assert!(t.elapsed() < Duration::from_secs(20), "the exec never ended");
+            running = Instant::now();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // Long enough for a session that does not drain to have closed its socket.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let mut late = Ok(());
+        for m in [
+            M::Binary(vec![b'x'; 8 * 1024].into()),
+            M::Binary(b"last line\n".to_vec().into()),
+            ws_json(json!({"type": "eof"})),
+        ] {
+            late = late.and(ws.send(m).await);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // A machine so busy that the stdin came after the drain proves nothing: again.
+        if running.elapsed() >= crate::api::WS_DRAIN {
+            continue;
+        }
+        let (out, code, reason) = tokio::time::timeout(Duration::from_secs(10), ws_collect_strict(&mut ws))
+            .await
+            .expect("the session never ended")
+            .expect("the connection broke before the Close");
+        late.expect("the late stdin was refused");
+        assert_eq!(code, Some(0), "{reason}");
+        assert!(reason.starts_with("guest_exit "), "{reason}");
+        assert!(
+            out == want,
+            "{} of {OUT} bytes of stdout, or not the same",
+            out.len()
+        );
+        on_time += 1;
+        if on_time == 5 {
+            return;
+        }
+    }
+    panic!("only {on_time} runs sent their stdin within the drain");
+}
+
+/// After the exit a client that never answers the Close, silent or still sending, holds its socket for `WS_DRAIN` and
+/// no longer: the drain is there, and a client that keeps sending does not extend it. `/v1/health` counts both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn websocket_drain_is_bounded_for_silent_and_trickling_clients() {
+    use futures_util::SinkExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let e = env();
+    let id = create_running(&e).await;
+    // Room for a busy machine; an unbounded drain would never end.
+    let limit = crate::api::WS_DRAIN + Duration::from_secs(8);
+    // The clocks below start once the command is launched, so its launch never passes for a drain; its sleep is slack
+    // for a client that hears of the launch late.
+    let start = ws_json(json!({"cmd": ["sh", "-c", "sleep 0.5; echo hi"]}));
+
+    // Silent: a clean end of stream, not a reset.
+    let mut ws = ws_open(&e, &id).await;
+    ws.send(start.clone()).await.unwrap();
+    ws_launched(&mut ws).await;
+    let t = Instant::now();
+    let (out, code, _) = ws_collect_strict(&mut ws).await.unwrap();
+    assert_eq!((out.as_slice(), code), (&b"hi\n"[..], Some(0)));
+    tokio::time::timeout(limit, raw_eof(&mut ws))
+        .await
+        .expect("a silent client holds the socket open")
+        .expect("not a clean end of stream");
+    assert!(t.elapsed() >= crate::api::WS_DRAIN, "no drain: {:?}", t.elapsed());
+    wait_drains(&e, (0, 1, 0)).await;
+
+    // Trickling: one empty (masked) stdin message every 10 ms, until the server has closed.
+    let mut ws = ws_open(&e, &id).await;
+    ws.send(start).await.unwrap();
+    ws_launched(&mut ws).await;
+    let t = Instant::now();
+    let (_, code, _) = ws_collect_strict(&mut ws).await.unwrap();
+    assert_eq!(code, Some(0));
+    let closing = Instant::now();
+    let mut buf = [0u8; 64];
+    loop {
+        assert!(
+            closing.elapsed() < limit,
+            "a trickling client holds the socket open"
+        );
+        if ws.get_mut().write_all(&[0x82, 0x80, 0, 0, 0, 0]).await.is_err() {
+            break;
+        }
+        let read = tokio::time::timeout(Duration::from_millis(10), ws.get_mut().read(&mut buf)).await;
+        if matches!(read, Ok(Ok(0)) | Ok(Err(_))) {
+            break;
+        }
+    }
+    assert!(t.elapsed() >= crate::api::WS_DRAIN, "no drain: {:?}", t.elapsed());
+    wait_drains(&e, (0, 2, 0)).await;
+
+    // A client that hangs up ends its drain itself.
+    let mut ws = ws_open(&e, &id).await;
+    ws.send(ws_json(json!({"cmd": ["true"]}))).await.unwrap();
+    let (_, code, _) = ws_collect_strict(&mut ws).await.unwrap();
+    assert_eq!(code, Some(0));
+    drop(ws);
+    wait_drains(&e, (1, 2, 0)).await;
+    wait_no_execs(&e).await;
+}
+
+/// A guest that takes one exec, prints `hi` and goes away without an exit, in place of the one listening on `uds`.
+fn dying_guest(uds: &std::path::Path) -> tokio::task::JoinHandle<()> {
+    use sbx_proto::asyncio::{accept_handshake, read_msg, write_msg};
+    std::fs::remove_file(uds).unwrap();
+    let l = tokio::net::UnixListener::bind(uds).unwrap();
+    tokio::spawn(async move {
+        let (mut s, _) = l.accept().await.unwrap();
+        accept_handshake(&mut s).await.unwrap();
+        let m = read_msg(&mut s).await.unwrap();
+        assert!(matches!(m, sbx_proto::Message::ExecStart(_)), "{m:?}");
+        write_msg(&mut s, &sbx_proto::Message::Stdout(b"hi\n".to_vec()))
+            .await
+            .unwrap();
+    })
+}
+
+/// A session that did not end with the guest's exit closes its socket at once, with no drain: neither before its
+/// command was launched (a bad first message) nor after (the guest is lost while the command runs).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn websocket_error_ends_are_not_drained() {
+    use futures_util::SinkExt;
+    let e = env();
+    let id = create_running(&e).await;
+    let uds = e.mgr.agent_uds(&id).unwrap();
+    for branch in ["bad_request", "frame_reader_err"] {
+        let launched = branch != "bad_request";
+        let mut took = vec![];
+        // One run faster than the drain proves there is none; a busy machine gets more tries.
+        let quick = loop {
+            let guest = launched.then(|| dying_guest(&uds));
+            let mut ws = ws_open(&e, &id).await;
+            let first = if launched {
+                ws_json(json!({"cmd": ["sleep", "600"]}))
+            } else {
+                tokio_tungstenite::tungstenite::Message::Text("not json".into())
+            };
+            ws.send(first).await.unwrap();
+            if launched {
+                ws_launched(&mut ws).await;
+            }
+            let (out, code, reason) = ws_collect_strict(&mut ws).await.unwrap();
+            assert_eq!(code, None);
+            assert_eq!(out, if launched { &b"hi\n"[..] } else { &b""[..] }, "{branch}");
+            assert!(reason.starts_with(&format!("{branch} ")), "{reason}");
+            let t = Instant::now();
+            tokio::time::timeout(Duration::from_secs(10), raw_eof(&mut ws))
+                .await
+                .expect("the socket stayed open")
+                .expect("not a clean end of stream");
+            if let Some(g) = guest {
+                g.await.unwrap();
+            }
+            if t.elapsed() < crate::api::WS_DRAIN / 2 {
+                break true;
+            }
+            took.push(t.elapsed());
+            if took.len() == 10 {
+                break false;
+            }
+        };
+        assert!(quick, "{branch}: every one held its socket: {took:?}");
+    }
+    assert_eq!(ws_drain_totals(&e).await, (0, 0, 0));
+    wait_no_execs(&e).await;
+}
+
+/// The drain itself: it ends at the client's Close, end of stream or error, reads no further than that, and a flood
+/// (of large messages or of empty ones) stops at the byte cap.
+#[tokio::test]
+async fn ws_drain_stops_at_the_close_and_at_the_byte_cap() {
+    use crate::api::{ws_drain, WsDrained, WS_DRAIN_BYTES};
+    use axum::extract::ws::Message as Ws;
+    use futures_util::{stream, StreamExt};
+    let data = |n: usize| Ok::<_, ()>(Ws::Binary(vec![0; n].into()));
+
+    let mut s = stream::iter([data(10), Ok(Ws::Text("x".into())), Ok(Ws::Close(None)), data(1)]);
+    assert_eq!(ws_drain(&mut s, WS_DRAIN_BYTES).await, WsDrained::Peer);
+    assert_eq!(s.count().await, 1, "read past the Close");
+    let mut s = stream::iter([data(10), Err(()), data(1)]);
+    assert_eq!(ws_drain(&mut s, WS_DRAIN_BYTES).await, WsDrained::Peer);
+    assert_eq!(s.count().await, 1, "read past the error");
+    let mut s = stream::iter([data(10)]);
+    assert_eq!(ws_drain(&mut s, WS_DRAIN_BYTES).await, WsDrained::Peer);
+
+    for size in [64 * 1024, 0] {
+        let mut n = 0usize;
+        let mut flood = stream::repeat_with(|| {
+            n += 1;
+            data(size)
+        });
+        assert_eq!(ws_drain(&mut flood, WS_DRAIN_BYTES).await, WsDrained::Cap);
+        drop(flood);
+        assert!(
+            n > 0 && n * (size + 64) <= WS_DRAIN_BYTES + size + 64,
+            "{n} x {size}"
+        );
+    }
 }

@@ -12,7 +12,7 @@ use hyper_util::rt::TokioIo;
 use rustls::pki_types::{CertificateDer, ServerName};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -1921,6 +1921,7 @@ async fn isolated_from_a_warm_base_removes_its_credential_files_first() {
                 ".ssh",
                 ".config/gh",
                 ".config/gcloud",
+                ".config/op",
                 ".azure",
                 ".gnupg",
                 ".claude",
@@ -2047,11 +2048,11 @@ async fn isolated_from_a_warm_base_removes_its_credential_files_first() {
 
 #[test]
 fn isolate_home_paths_cover_the_baked_harnesses() {
-    // #97 P2 #1: the sign-in stores of claude, codex, pi and gemini, on top of Phase 4's 26. A client's own state dir
-    // scrubbed by allowlist is no entry here, nor hardcoded in ISOLATE_SCRIPT: it comes per create
-    // (`isolate_scrub_extra` / `isolate_preserve`).
+    // #97 P2 #1: the sign-in stores of claude, codex, pi and gemini, on top of Phase 4's 26 and v1.1's 6 (git, op,
+    // RubyGems, Bundler, Composer). A client's own state dir scrubbed by allowlist is no entry here, nor hardcoded in
+    // ISOLATE_SCRIPT: it comes per create (`isolate_scrub_extra` / `isolate_preserve`).
     let p = crate::manager::ISOLATE_HOME_PATHS;
-    assert_eq!(p.len(), 31, "{p:?}");
+    assert_eq!(p.len(), 37, "{p:?}");
     for want in [".claude", ".claude.json", ".codex", ".pi", ".gemini"] {
         assert!(p.contains(&want), "{want} missing from ISOLATE_HOME_PATHS");
     }
@@ -2150,6 +2151,8 @@ fn isolate_script_keeps_only_a_real_preserved_dir() {
             &r.to_string_lossy(),
             &[".tool".to_string()],
             &[".tool/bin".to_string()],
+            &Default::default(),
+            &Default::default(),
         );
         std::process::Command::new(&argv[0])
             .args(&argv[1..])
@@ -2262,8 +2265,8 @@ fn issue(ca: &Ca, cert: &Path, key: &Path, n: u32) -> Vec<u8> {
     leaf.der().to_vec()
 }
 
-struct Ep {
-    e: Env,
+pub(crate) struct Ep {
+    pub(crate) e: Env,
     ca: Ca,
     port: u16,
     cert: PathBuf,
@@ -2271,12 +2274,13 @@ struct Ep {
     _tls: tempfile::TempDir,
 }
 
-fn ep_env() -> Ep {
+pub(crate) fn ep_env() -> Ep {
     let tls = tempfile::tempdir().unwrap();
     let (cert, key) = (tls.path().join("cert.pem"), tls.path().join("key.pem"));
     let ca = new_ca();
     issue(&ca, &cert, &key, 1);
-    let base = 31_000 + (std::process::id() % 400) as u16 * 40 + PORTS.fetch_add(1, Ordering::SeqCst) % 8 * 5;
+    let base =
+        31_000 + (std::process::id() % 100) as u16 * 160 + PORTS.fetch_add(1, Ordering::SeqCst) % 32 * 5;
     let (c2, k2) = (cert.clone(), key.clone());
     let e = env_with(move |c| {
         c.endpoint_host = Some("localhost".into());
@@ -3557,6 +3561,482 @@ async fn public_endpoints_follow_the_inbound_mode_and_close_on_stop() {
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
 
+async fn revoke(e: &Env, id: &str, port: u16, query: &str) -> (StatusCode, Value) {
+    let uri = format!("/v1/sandboxes/{id}/endpoints/{port}{query}");
+    call(&e.app, "DELETE", &uri, None).await
+}
+
+fn revoked_json(port: u16, public: bool, was_open: bool) -> Value {
+    json!({"port": port, "public": public, "revoked": true, "was_open": was_open})
+}
+
+async fn create_open(e: &Env) -> String {
+    let body = json!({"image": "smoke-docker", "thread": "t", "vcpu": 1, "mem_mib": 512, "disk_gib": 4, "inbound": "open"});
+    let (s, v) = call(&e.app, "POST", "/v1/sandboxes", Some(body)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let id = v["id"].as_str().unwrap().to_string();
+    wait_state(e, &id, "running").await;
+    id
+}
+
+/// Opens the private endpoint of `svc`: its URL key.
+async fn open_private(e: &Env, id: &str, svc: u16) -> String {
+    let (s, v) = endpoint(e, id, svc, false).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    token_of(v["url"].as_str().unwrap())
+}
+
+/// Opens the public endpoint of `svc`: its host port.
+async fn open_public(e: &Env, id: &str, svc: u16) -> u16 {
+    let (s, v) = endpoint(e, id, svc, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    v["url"]
+        .as_str()
+        .unwrap()
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+/// The session cookie (as a `Cookie` header) the URL key `tok` hands out.
+async fn jar_of(port: u16, ca: &CertificateDer<'static>, tok: &str) -> String {
+    let (s, h, b) = https_req(port, ca, &format!("/echo?_token={tok}"), &[]).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    ep_cookie(&session_of(&h))
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let t = Instant::now();
+    while !done() {
+        assert!(t.elapsed() < Duration::from_secs(5), "never: {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Revoking one private port ends its URL key, its session cookie and its WebSockets, while the same sandbox's other
+/// port, the public endpoint of the same port and another sandbox's endpoint of the same port keep working on the
+/// connections they have. Opened again it has new keys, and the old ones stay refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revoking_a_private_port_cuts_that_endpoint_and_nothing_else() {
+    let Ep { e, ca, port, .. } = ep_env();
+    let (a, b) = (guest_service().await, guest_service().await);
+    let (id, other) = (create_open(&e).await, create_running(&e).await);
+    let (tok_a, tok_b) = (open_private(&e, &id, a).await, open_private(&e, &id, b).await);
+    let tok_other = open_private(&e, &other, a).await;
+    let pub_a = open_public(&e, &id, a).await;
+    let (jar_a, jar_b) = (
+        jar_of(port, &ca.der, &tok_a).await,
+        jar_of(port, &ca.der, &tok_b).await,
+    );
+    // On `a`: a WebSocket by its key and one by its cookie. Beside it: `b`, public `a`, and the other sandbox's `a`.
+    let mut by_key = wss(port, &ca.der, &format!("/ws?_token={tok_a}")).await.unwrap();
+    let (mut by_cookie, _, _) = wss_with(port, &ca.der, "/ws", &[("cookie", &jar_a)])
+        .await
+        .unwrap();
+    let mut kept = vec![
+        wss(port, &ca.der, &format!("/ws?_token={tok_b}")).await.unwrap(),
+        wss_with(port, &ca.der, "/ws", &[("cookie", &jar_b)])
+            .await
+            .unwrap()
+            .0,
+        wss(pub_a, &ca.der, "/ws").await.unwrap(),
+        wss(port, &ca.der, &format!("/ws?_token={tok_other}"))
+            .await
+            .unwrap(),
+    ];
+    for ws in [&mut by_key, &mut by_cookie].into_iter().chain(&mut kept) {
+        assert_eq!(echo(ws, "before").await, "echo:before");
+    }
+    // A client connection that has carried both ports, and stays open.
+    let mut conn = https_conn(port, &ca.der).await;
+    for jar in [&jar_a, &jar_b] {
+        let (s, _, _) = send_on(&mut conn, port, "/echo", &[("cookie", jar)]).await;
+        assert_eq!(s, StatusCode::OK);
+    }
+    until("only the WebSockets hold tunnels", || {
+        e.mgr.endpoints.tunnels_in_use(&id) == 5
+    })
+    .await;
+
+    assert_eq!(
+        revoke(&e, &id, a, "").await,
+        (StatusCode::OK, revoked_json(a, false, true))
+    );
+    assert_cut(&mut by_key).await;
+    assert_cut(&mut by_cookie).await;
+    for ws in &mut kept {
+        assert_eq!(echo(ws, "after").await, "echo:after");
+    }
+    until("the cut WebSockets' tunnels are free", || {
+        e.mgr.endpoints.tunnels_in_use(&id) == 3
+    })
+    .await;
+    assert_eq!(e.mgr.endpoints.counts(), (2, 1));
+    // The kept-alive connection survives: `a`'s key and cookie are refused on it, `b`'s work.
+    let (by_a, by_b) = (format!("/echo?_token={tok_a}"), format!("/echo?_token={tok_b}"));
+    for (pq, jar, want) in [
+        (by_a.as_str(), None, StatusCode::FORBIDDEN),
+        ("/echo", Some(&jar_a), StatusCode::FORBIDDEN),
+        (by_b.as_str(), None, StatusCode::OK),
+        ("/echo", Some(&jar_b), StatusCode::OK),
+    ] {
+        let headers: Vec<(&str, &str)> = jar.iter().map(|j| ("cookie", j.as_str())).collect();
+        let (s, h, body) = send_on(&mut conn, port, pq, &headers).await;
+        assert_eq!(s, want, "{body}");
+        if want == StatusCode::FORBIDDEN {
+            assert_eq!((body.as_str(), set_cookies(&h).len()), ("", 0));
+        } else {
+            assert_eq!(echoed(&body).0, u64::from(b));
+        }
+    }
+    let (s, _, body) = https_req(pub_a, &ca.der, "/echo", &[]).await;
+    assert_eq!((s, echoed(&body).0), (StatusCode::OK, u64::from(a)));
+    let (s, _) = https_get(port, &ca.der, &format!("/echo?_token={tok_other}"), &[]).await;
+    assert_eq!(s, StatusCode::OK);
+    // Idempotent, and a second revoke touches nothing either.
+    assert_eq!(
+        revoke(&e, &id, a, "?public=false").await,
+        (StatusCode::OK, revoked_json(a, false, false))
+    );
+    for ws in &mut kept {
+        assert_eq!(echo(ws, "again").await, "echo:again");
+    }
+
+    // Opened again: new keys, which work; the old ones never do, on a new connection or the kept one.
+    let tok_new = open_private(&e, &id, a).await;
+    assert_ne!(tok_new, tok_a);
+    let jar_new = jar_of(port, &ca.der, &tok_new).await;
+    assert_ne!(jar_new, jar_a);
+    let mut ws = wss(port, &ca.der, &format!("/ws?_token={tok_new}"))
+        .await
+        .unwrap();
+    assert_eq!(echo(&mut ws, "new").await, "echo:new");
+    let (s, _, _) = https_req(port, &ca.der, "/echo", &[("cookie", &jar_new)]).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _, _) = send_on(&mut conn, port, &by_a, &[]).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _, _) = send_on(&mut conn, port, "/echo", &[("cookie", &jar_a)]).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    for (pq, headers) in [
+        (format!("/ws?_token={tok_a}"), vec![]),
+        ("/ws".to_string(), vec![("cookie", jar_a.as_str())]),
+    ] {
+        let err = wss_with(port, &ca.der, &pq, &headers).await.unwrap_err();
+        assert!(err.contains("403"), "{err}");
+    }
+    // Every tunnel comes back once its WebSocket is gone.
+    drop((ws, kept, by_key, by_cookie));
+    until("no tunnel is left", || e.mgr.endpoints.tunnels_in_use(&id) == 0).await;
+}
+
+/// Revoking a public port closes its listener and every connection to it (idle ones and WebSockets), while the private
+/// endpoint of the same port and the sandbox's other ports, public and private, keep working.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revoking_a_public_port_closes_its_listener_and_nothing_else() {
+    let Ep { e, ca, port, .. } = ep_env();
+    let (a, b) = (guest_service().await, guest_service().await);
+    let id = create_open(&e).await;
+    let (pub_a, pub_b) = (open_public(&e, &id, a).await, open_public(&e, &id, b).await);
+    let (tok_a, tok_b) = (open_private(&e, &id, a).await, open_private(&e, &id, b).await);
+    let mut cut = wss(pub_a, &ca.der, "/ws").await.unwrap();
+    assert_eq!(echo(&mut cut, "before").await, "echo:before");
+    let mut kept = vec![
+        wss(pub_b, &ca.der, "/ws").await.unwrap(),
+        wss(port, &ca.der, &format!("/ws?_token={tok_a}")).await.unwrap(),
+        wss(port, &ca.der, &format!("/ws?_token={tok_b}")).await.unwrap(),
+    ];
+    let mut idle = https_conn(pub_a, &ca.der).await;
+    let (s, _, _) = send_on(&mut idle, pub_a, "/echo", &[]).await;
+    assert_eq!(s, StatusCode::OK);
+
+    assert_eq!(
+        revoke(&e, &id, a, "?public=true").await,
+        (StatusCode::OK, revoked_json(a, true, true))
+    );
+    assert_cut(&mut cut).await;
+    until("the idle connection is closed", || idle.is_closed()).await;
+    let t = Instant::now();
+    while tokio::net::TcpStream::connect(("127.0.0.1", pub_a)).await.is_ok() {
+        assert!(t.elapsed() < Duration::from_secs(3), "public port still open");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for ws in &mut kept {
+        assert_eq!(echo(ws, "after").await, "echo:after");
+    }
+    let (s, _) = https_get(port, &ca.der, &format!("/echo?_token={tok_a}"), &[]).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = https_get(pub_b, &ca.der, "/echo", &[]).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(e.mgr.endpoints.counts(), (2, 1));
+    assert_eq!(
+        revoke(&e, &id, a, "?public=true").await,
+        (StatusCode::OK, revoked_json(a, true, false))
+    );
+    // Opened again: a listener that serves.
+    let again = open_public(&e, &id, a).await;
+    let mut ws = wss(again, &ca.der, "/ws").await.unwrap();
+    assert_eq!(echo(&mut ws, "new").await, "echo:new");
+    drop((ws, kept, cut, idle));
+    until("no tunnel is left", || e.mgr.endpoints.tunnels_in_use(&id) == 0).await;
+}
+
+/// A guest service whose answers never end, and how many connections to it are open: `/hang` never answers, `/stream`
+/// sends one chunk and holds, `/flood` sends chunks for as long as they are taken.
+async fn slow_guest() -> (u16, Arc<AtomicUsize>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let open = Arc::new(AtomicUsize::new(0));
+    let count = open.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let count = count.clone();
+            count.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    match s.read_u8().await {
+                        Ok(c) => head.push(c),
+                        Err(_) => break,
+                    }
+                }
+                let start = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n";
+                if head.starts_with(b"GET /stream") {
+                    let _ = s.write_all(start.as_bytes()).await;
+                } else if head.starts_with(b"GET /flood") {
+                    let _ = s.write_all(start.as_bytes()).await;
+                    let chunk = format!("10000\r\n{}\r\n", "x".repeat(0x10000));
+                    while s.write_all(chunk.as_bytes()).await.is_ok() {}
+                }
+                while matches!(s.read(&mut [0; 1024]).await, Ok(n) if n > 0) {}
+                count.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+    (port, open)
+}
+
+/// A revocation ends what it catches midway, on either listener, and frees its tunnel: a request the guest has not
+/// answered is `403` without a session cookie, a streaming response ends in an error (never as if it were complete),
+/// and so does one whose client stopped reading.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revoking_an_endpoint_ends_requests_in_flight_and_frees_their_tunnels() {
+    let Ep { e, ca, port, .. } = ep_env();
+    let svc = guest_service().await;
+    let id = create_open(&e).await;
+    let tok_kept = open_private(&e, &id, svc).await;
+    let mut kept = wss(port, &ca.der, &format!("/ws?_token={tok_kept}"))
+        .await
+        .unwrap();
+    assert_eq!(echo(&mut kept, "before").await, "echo:before");
+    for public in [false, true] {
+        let (slow, open) = slow_guest().await;
+        let (at, key) = if public {
+            (open_public(&e, &id, slow).await, String::new())
+        } else {
+            (port, format!("?_token={}", open_private(&e, &id, slow).await))
+        };
+        let get = |pq: String| {
+            hyper::Request::builder()
+                .uri(pq)
+                .header("host", format!("localhost:{at}"))
+                .body(Empty::<Bytes>::new())
+                .unwrap()
+        };
+        let mut hung = https_conn(at, &ca.der).await;
+        let hang = tokio::spawn(hung.send_request(get(format!("/hang{key}"))));
+        let mut c1 = https_conn(at, &ca.der).await;
+        let mut streaming = c1.send_request(get(format!("/stream{key}"))).await.unwrap();
+        assert_eq!(streaming.status(), StatusCode::OK);
+        let first = streaming.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(&first[..], b"hello");
+        // Its body is never read: the proxy's writes to this client block.
+        let mut c2 = https_conn(at, &ca.der).await;
+        let stalled = c2.send_request(get(format!("/flood{key}"))).await.unwrap();
+        assert_eq!(stalled.status(), StatusCode::OK);
+        until("all three reached the guest", || open.load(Ordering::SeqCst) == 3).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(e.mgr.endpoints.tunnels_in_use(&id), 4);
+
+        let (s, v) = revoke(&e, &id, slow, if public { "?public=true" } else { "" }).await;
+        assert_eq!((s, v), (StatusCode::OK, revoked_json(slow, public, true)));
+        until("the guest's connections are closed", || {
+            open.load(Ordering::SeqCst) == 0
+        })
+        .await;
+        until("only the other port's tunnel is left", || {
+            e.mgr.endpoints.tunnels_in_use(&id) == 1
+        })
+        .await;
+        let hang = tokio::time::timeout(Duration::from_secs(3), hang)
+            .await
+            .expect("the hung request ended")
+            .unwrap();
+        match hang {
+            // A public connection is closed as a whole.
+            Err(_) if public => {}
+            Ok(r) => {
+                assert_eq!(r.status(), StatusCode::FORBIDDEN);
+                assert_eq!(set_cookies(r.headers()).len(), 0);
+            }
+            Err(err) => panic!("{err}"),
+        }
+        let rest = tokio::time::timeout(Duration::from_secs(3), streaming.into_body().collect())
+            .await
+            .expect("the stream ended");
+        assert!(rest.is_err(), "a cut body looked complete");
+        until("the cut stream's connection is closed", || c1.is_closed()).await;
+        drop(stalled);
+        assert_eq!(echo(&mut kept, "after").await, "echo:after");
+    }
+}
+
+/// `DELETE .../endpoints/{port}`: `lifetime` on open; idempotent in every state but `destroyed`; a name in place of the
+/// id; `404` for what does not exist (no lock entry made for it); whatever is wrong with the port or the query is a
+/// JSON `invalid_input`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn endpoint_revocation_answers_every_state_and_refuses_bad_input() {
+    let Ep { e, .. } = ep_env();
+    let id = create_open(&e).await;
+    for public in [false, true] {
+        let (s, v) = endpoint(&e, &id, 8931, public).await;
+        assert_eq!(
+            (s, v["lifetime"].as_str()),
+            (StatusCode::OK, Some("until_stopped"))
+        );
+        assert!(v.get("expires_at").is_none(), "{v}");
+    }
+    // Bad input revokes nothing.
+    let path = |p: &str| format!("/v1/sandboxes/{id}/endpoints/{p}");
+    for bad in [
+        "0",
+        "65536",
+        "99999999999999999999",
+        "+80",
+        "-1",
+        "abc",
+        "80a",
+        "8931%20",
+        "%2B80",
+        "%ff",
+        "8931?public=1",
+        "8931?public=",
+        "8931?public",
+        "8931?public=TRUE",
+        "8931?public=true&public=true",
+        "8931?public=false&public=true",
+        "8931?force=true",
+        "8931?public=true&x=1",
+        "8931?public=%ff",
+        "8931?%ff",
+    ] {
+        let (s, v) = call(&e.app, "DELETE", &path(bad), None).await;
+        assert_eq!(
+            (s, v["error"]["code"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("invalid_input")),
+            "{bad}: {v}"
+        );
+        assert!(v["error"]["message"].is_string(), "{bad}: {v}");
+    }
+    assert_eq!(e.mgr.endpoints.counts(), (1, 1));
+    // Without the token: 401, and nothing is revoked.
+    let (s, _, _) = call_raw(&e.app, "DELETE", &path("8931"), None, None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert_eq!(e.mgr.endpoints.counts(), (1, 1));
+    // By name.
+    let (s, v) = call(
+        &e.app,
+        "PATCH",
+        &format!("/v1/sandboxes/{id}"),
+        Some(json!({"name": "preview"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        revoke(&e, "preview", 8931, "?public=true").await,
+        (StatusCode::OK, revoked_json(8931, true, true))
+    );
+    assert_eq!(e.mgr.endpoints.counts(), (1, 0));
+    assert_eq!(
+        revoke(&e, "preview", 8931, "").await,
+        (StatusCode::OK, revoked_json(8931, false, true))
+    );
+    assert_eq!(e.mgr.endpoints.counts(), (0, 0));
+    // Every state of an existing sandbox.
+    for state in ["starting", "running", "stopping", "stopped", "failed"] {
+        e.mgr.db().set_state(&id, state).unwrap();
+        for (query, public) in [("", false), ("?public=true", true)] {
+            assert_eq!(
+                revoke(&e, &id, 8931, query).await,
+                (StatusCode::OK, revoked_json(8931, public, false)),
+                "{state}"
+            );
+        }
+    }
+    e.mgr.db().set_state(&id, "running").unwrap();
+    // Really stopped: its endpoints went with it.
+    open_private(&e, &id, 8931).await;
+    let (s, _) = call(&e.app, "POST", &format!("/v1/sandboxes/{id}/kill"), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        revoke(&e, &id, 8931, "").await,
+        (StatusCode::OK, revoked_json(8931, false, false))
+    );
+    // Destroyed while the revoke waits for the sandbox's lock.
+    let late = create_running(&e).await;
+    let held = e.mgr.lock_sandbox(&late).await;
+    let mgr = e.mgr.clone();
+    let id2 = late.clone();
+    let waiting = tokio::spawn(async move { mgr.revoke_endpoint(&id2, 8931, false, None).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!waiting.is_finished(), "it takes the sandbox's lock");
+    e.mgr.db().set_state(&late, "destroyed").unwrap();
+    drop(held);
+    assert!(matches!(
+        waiting.await.unwrap(),
+        Err(crate::manager::Fail::NotFound(_))
+    ));
+    // Unknown, destroyed, and a name nobody has.
+    call(&e.app, "DELETE", &format!("/v1/sandboxes/{id}"), None).await;
+    let locks = e.mgr.lock_entries();
+    for gone in [id.as_str(), late.as_str(), "sbx_00000000000000ff", "preview"] {
+        let (s, v) = revoke(&e, gone, 8931, "").await;
+        assert_eq!(
+            (s, v["error"]["code"].as_str()),
+            (StatusCode::NOT_FOUND, Some("not_found")),
+            "{gone}: {v}"
+        );
+    }
+    assert_eq!(
+        e.mgr.lock_entries(),
+        locks,
+        "no lock entry for what does not exist"
+    );
+}
+
+/// Nothing to revoke is no error, whatever would refuse to open: `closed` inbound, or a daemon without endpoints.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revoking_where_no_endpoint_can_be_opened_is_a_no_op() {
+    let e = env();
+    assert!(!e.mgr.endpoints.enabled());
+    let id = create_running(&e).await;
+    let Ep { e: with_tls, .. } = ep_env();
+    let body = json!({"image": "smoke-docker", "thread": "t", "vcpu": 1, "mem_mib": 512, "disk_gib": 4, "inbound": "closed"});
+    let (_, v) = call(&with_tls.app, "POST", "/v1/sandboxes", Some(body)).await;
+    let closed = v["id"].as_str().unwrap().to_string();
+    wait_state(&with_tls, &closed, "running").await;
+    for (e, id) in [(&e, &id), (&with_tls, &closed)] {
+        for (query, public) in [("", false), ("?public=true", true)] {
+            assert_eq!(
+                revoke(e, id, 8931, query).await,
+                (StatusCode::OK, revoked_json(8931, public, false))
+            );
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_certificate_reloads_without_dropping_a_websocket() {
     let Ep {
@@ -3740,7 +4220,10 @@ fn reclaim_env(hold_ms: u64) -> Env {
     })
 }
 
-fn restarted_ago(e: &Env, id: &str, by_s: i64) {
+/// `id`, running, as if (re)started `by_s` seconds ago, and idle: its boot lets go of the sandbox lock only a moment
+/// after the row says `running`, and a reclaim tick passes over a busy sandbox.
+async fn restarted_ago(e: &Env, id: &str, by_s: i64) {
+    drop(e.mgr.hold_lock(id).await);
     e.mgr.db().set_started_at(id, crate::db::now() - by_s).unwrap();
 }
 
@@ -3757,7 +4240,7 @@ async fn balloon_tick_pulses_old_idle_running_sandboxes_and_always_deflates() {
     let r = e.mgr.balloon_tick().await;
     assert!(r.active && r.pulsed.is_empty(), "{r:?}");
     assert!(e.backend.balloon.sets(&id).is_empty());
-    restarted_ago(&e, &id, 120);
+    restarted_ago(&e, &id, 120).await;
     let r = e.mgr.balloon_tick().await;
     assert_eq!(r.pulsed, vec![id.clone()]);
     assert_eq!(e.backend.balloon.sets(&id), vec![488, 0]);
@@ -3796,7 +4279,7 @@ async fn balloon_tick_pulses_old_idle_running_sandboxes_and_always_deflates() {
 async fn pulse_in_flight(e: &Env, id: &str) -> tokio::task::JoinHandle<crate::balloon::TickReport> {
     e.backend.balloon.inflate_pct.store(0, Ordering::SeqCst);
     e.backend.balloon.set_stats(id, cached_1g());
-    restarted_ago(e, id, 120);
+    restarted_ago(e, id, 120).await;
     e.probe.mem.store(20_000, Ordering::SeqCst);
     let mgr = e.mgr.clone();
     let task = tokio::spawn(async move { mgr.balloon_tick().await });
@@ -3885,7 +4368,7 @@ async fn a_warm_save_fails_closed_while_the_balloon_will_not_deflate() {
     let e = reclaim_env(400);
     let id = create_running(&e).await;
     e.backend.balloon.set_stats(&id, cached_1g());
-    restarted_ago(&e, &id, 120);
+    restarted_ago(&e, &id, 120).await;
     e.probe.mem.store(20_000, Ordering::SeqCst);
     e.backend.balloon.fail_deflates.store(2, Ordering::SeqCst);
     assert_eq!(e.mgr.balloon_tick().await.pulsed, vec![id.clone()]);

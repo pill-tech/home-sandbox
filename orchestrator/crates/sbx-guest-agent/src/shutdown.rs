@@ -2,11 +2,15 @@
 //!
 //! 1. every userspace process but the agent and its ancestors gets `SIGTERM` (at most [`TERM_DRAIN`]), then `SIGKILL`
 //!    (at most [`KILL_DRAIN`]), so nothing writes to the upper any more;
-//! 2. `sync()`, the Docker binds of the upper unmounted, `/` and the upper remounted read-only. OverlayFS keeps a
+//! 2. every `binfmt_misc` handler is removed. One registered with the `F` flag (`tonistiigi/binfmt --install`) keeps its
+//!    interpreter open in the kernel, and with it the deleted overlay of the container that registered it. Ending the
+//!    processes does not release that, and on an upper with ext4's `orphan_file` those deleted inodes make the
+//!    read-only remount record a file system error;
+//! 3. `sync()`, the Docker binds of the upper unmounted, `/` and the upper remounted read-only. OverlayFS keeps a
 //!    private mount of the upper, so that remount may be refused (`EBUSY`): then sysrq `u` remounts every block-backed
 //!    file system read-only at the superblock (at most [`RO_WAIT`]);
-//! 3. a read-only upper is synced once more; one that is still writable is frozen instead (`FIFREEZE`);
-//! 4. `RB_AUTOBOOT`, which ends the VMM.
+//! 4. a read-only upper is synced once more; one that is still writable is frozen instead (`FIFREEZE`);
+//! 5. `RB_AUTOBOOT`, which ends the VMM.
 //!
 //! At most about 4.5 s of waiting, inside home-sandboxd's 10 s graceful-stop window. Two rules hold throughout:
 //! * PID 1 (`tini`) and the agent's ancestors are never signalled. `tini` exits when its direct child (`sbx-init`)
@@ -17,8 +21,8 @@
 
 use crate::snapshot;
 use std::collections::{HashMap, HashSet};
-use std::io;
-use std::path::PathBuf;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -40,6 +44,8 @@ const SYSRQ_REMOUNT: u32 = 0x20;
 const MAX_ANCESTORS: usize = 64;
 /// Bind mounts of the upper made by `sbx-init`.
 const UPPER_BINDS: [&str; 2] = ["/var/lib/docker", "/var/lib/containerd"];
+/// `-1` written here removes every `binfmt_misc` handler. `sbx-init` mounts it; a kernel without it has no such file.
+const BINFMT_STATUS: &str = "/proc/sys/fs/binfmt_misc/status";
 
 /// What the shutdown reads from one `/proc/<pid>/stat`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,6 +132,8 @@ pub(crate) trait Machine {
     fn now(&self) -> Duration;
     fn sleep(&self, d: Duration);
     fn thaw(&self);
+    /// Remove every `binfmt_misc` handler, best effort.
+    fn clear_binfmt(&self);
     fn sync(&self);
     fn unmount(&self, target: &str);
     /// Remount `/`, then the upper, read-only; both best effort.
@@ -176,6 +184,8 @@ fn end_processes(m: &dyn Machine) {
 /// Make the upper clean on disk: read-only at its superblock, or at least flushed and frozen.
 fn quiesce(m: &dyn Machine) {
     m.thaw();
+    // After the processes, so none registers another; before the first sync, which then writes out what this frees.
+    m.clear_binfmt();
     m.sync();
     for t in UPPER_BINDS {
         m.unmount(t);
@@ -217,6 +227,22 @@ pub(crate) struct Guest {
 
 fn cstr(s: &str) -> std::ffi::CString {
     std::ffi::CString::new(s).unwrap_or_default()
+}
+
+/// Remove every `binfmt_misc` handler through its `status` file at `path`. Not mounted: nothing to do. Any other failure
+/// is only logged.
+fn clear_binfmt_at(path: &Path) {
+    // Never created: without the mount there is no such file.
+    let cleared = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|mut f| f.write_all(b"-1"));
+    match cleared {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            eprintln!("sbx-guest-agent: shutdown: binfmt_misc clear: {e}")
+        }
+        _ => {}
+    }
 }
 
 fn remount_one_ro(target: &str) {
@@ -271,6 +297,10 @@ impl Machine for Guest {
             Ok(snapshot::InheritedFreeze::NotFrozen) => {}
             Err(e) => eprintln!("sbx-guest-agent: shutdown: FITHAW: {e}"),
         }
+    }
+
+    fn clear_binfmt(&self) {
+        clear_binfmt_at(Path::new(BINFMT_STATUS));
     }
 
     fn sync(&self) {
@@ -528,6 +558,9 @@ mod tests {
         fn thaw(&self) {
             self.note("thaw");
         }
+        fn clear_binfmt(&self) {
+            self.note("clear-binfmt");
+        }
         fn sync(&self) {
             self.note("sync");
         }
@@ -559,8 +592,9 @@ mod tests {
         }
     }
 
-    const QUIESCE: [&str; 5] = [
+    const QUIESCE: [&str; 6] = [
         "thaw",
+        "clear-binfmt",
         "sync",
         "umount /var/lib/docker",
         "umount /var/lib/containerd",
@@ -592,6 +626,59 @@ mod tests {
             .collect();
         assert_eq!(f.log(), want);
         assert!(f.now() < Duration::from_millis(300), "{:?}", f.now());
+    }
+
+    /// A handler pins files of the upper until it is removed: once, when no process is left to register another, and
+    /// before anything that writes the upper out or turns it read-only. Also when not every process could be ended.
+    #[test]
+    fn binfmt_handlers_go_after_the_processes_and_before_the_upper() {
+        let mut stuck = Fake::new(&[(proc(20, 11), Takes::Nothing)]);
+        stuck.sysrq_after = None;
+        let no_chain = Fake::new(&[(proc(20, 11), Takes::Term)]);
+        no_chain.procs.borrow_mut().retain(|(p, _)| p.pid != 12);
+        for f in [
+            Fake::new(&[(proc(20, 11), Takes::KillOnly), (proc(21, 1), Takes::Term)]),
+            stuck,
+            no_chain,
+        ] {
+            run(&f);
+            let log = f.log();
+            let at: Vec<usize> = (0..log.len()).filter(|&i| log[i] == "clear-binfmt").collect();
+            assert_eq!(at.len(), 1, "{log:?}");
+            let (before, after) = (&log[..at[0]], &log[at[0] + 1..]);
+            assert_eq!(before.last().unwrap(), "thaw", "{log:?}");
+            assert!(
+                before.iter().all(|l| l == "thaw" || l.starts_with("kill ")),
+                "{log:?}"
+            );
+            assert!(!after.iter().any(|l| l.starts_with("kill ")), "{log:?}");
+            assert_eq!(
+                after[..4],
+                [
+                    "sync",
+                    "umount /var/lib/docker",
+                    "umount /var/lib/containerd",
+                    "remount-ro"
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn clearing_binfmt_writes_minus_one_and_never_fails() {
+        let dir = std::env::temp_dir().join(format!("sbx-binfmt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = dir.join("status");
+        // Not mounted: a no-op that does not create the file.
+        clear_binfmt_at(&status);
+        assert!(!status.exists());
+        std::fs::write(&status, "").unwrap();
+        clear_binfmt_at(&status);
+        assert_eq!(std::fs::read_to_string(&status).unwrap(), "-1");
+        // It cannot be written (a directory): only logged.
+        clear_binfmt_at(&dir);
+        assert!(dir.is_dir());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
